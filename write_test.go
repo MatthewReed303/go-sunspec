@@ -17,7 +17,18 @@ import (
 // ctlServer attached to the instances the registry does not know.
 func writeTarget(t testing.TB, srv *Server, conf modbus.Config) (*Device, *Server) {
 	t.Helper()
+	return writeTargetVia(t, srv, conf, nil)
+}
+
+// writeTargetVia is writeTarget with the client connected to the address via
+// returns for the server's address ("host:port"), such as a proxy in front of
+// it; a nil via connects to the server itself.
+func writeTargetVia(t testing.TB, srv *Server, conf modbus.Config, via func(addr string) string) (*Device, *Server) {
+	t.Helper()
 	addr, _ := startModbus(t, srv)
+	if via != nil {
+		addr = via(addr)
+	}
 	conf.URL, conf.Logger = "tcp://"+addr, modbus.NopLogger()
 	if conf.Timeout == 0 {
 		conf.Timeout = 2 * time.Second

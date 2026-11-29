@@ -6,8 +6,11 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
+	"net"
 	"reflect"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,18 +23,32 @@ import (
 // with a documented error, and then the device is unchanged; when it
 // succeeds, only the point's registers changed and it reports what the
 // device now holds.
+//
+// With cut set, the device drops the connection before the call, as a
+// device does with one left idle past its timeout (the fake device's is
+// 30 s, which a fuzz worker that gets no input for a while runs into). The
+// call may then fail with the error of the lost connection, which go-modbus
+// returns as is (io.EOF, a reset, ...; ERRORS.md, "Inherited Modbus
+// behaviour"), and the device must be unchanged; the call after it
+// reconnects, and is checked like any other.
 func FuzzWritePoint(f *testing.F) {
-	f.Add(uint8(0), "Rw", uint8(0), int64(33), 0.0, "", []byte{})
-	f.Add(uint8(0), "Lim", uint8(1), int64(0), 2.5, "", []byte{})
-	f.Add(uint8(0), "Name", uint8(2), int64(0), 0.0, "zz", []byte{})
-	f.Add(uint8(0), "Wide", uint8(3), int64(0), 0.0, "", []byte{0, 1, 0, 2})
-	f.Add(uint8(0), "Ro", uint8(0), int64(1), 0.0, "", []byte{})
-	f.Add(uint8(2), "NCrv", uint8(0), int64(1), 0.0, "", []byte{})
-	f.Add(uint8(2), "En", uint8(4), int64(0), 0.0, "ON", []byte{})
-	f.Add(uint8(1), "X", uint8(0), int64(1), 0.0, "", []byte{})
-	f.Add(uint8(0), "Lim_SF", uint8(0), int64(-40), 0.0, "", []byte{})
+	f.Add(uint8(0), "Rw", uint8(0), int64(33), 0.0, "", []byte{}, false)
+	f.Add(uint8(0), "Lim", uint8(1), int64(0), 2.5, "", []byte{}, false)
+	f.Add(uint8(0), "Name", uint8(2), int64(0), 0.0, "zz", []byte{}, false)
+	f.Add(uint8(0), "Wide", uint8(3), int64(0), 0.0, "", []byte{0, 1, 0, 2}, false)
+	f.Add(uint8(0), "Ro", uint8(0), int64(1), 0.0, "", []byte{}, false)
+	f.Add(uint8(2), "NCrv", uint8(0), int64(1), 0.0, "", []byte{}, false)
+	f.Add(uint8(2), "En", uint8(4), int64(0), 0.0, "ON", []byte{}, false)
+	f.Add(uint8(1), "X", uint8(0), int64(1), 0.0, "", []byte{}, false)
+	f.Add(uint8(0), "Lim_SF", uint8(0), int64(-40), 0.0, "", []byte{}, false)
+	f.Add(uint8(0), "Rw", uint8(0), int64(-29), 0.0, "", []byte{}, true)
 
-	dev, srv := writeTarget(f, ctlServer(f, nil), modbus.Config{Timeout: 2 * time.Second})
+	var proxy *chaosProxy
+	dev, srv := writeTargetVia(f, ctlServer(f, nil), modbus.Config{Timeout: 2 * time.Second}, func(addr string) string {
+		proxy = startChaosProxy(f, addr, 1, chaosDelay)
+		f.Cleanup(proxy.stop)
+		return proxy.addr
+	})
 	curves := &Values{}
 	curves.Add("Crv", (&Values{}).Set("X_SF", -1)).Add("Pt", (&Values{}).Set("X", 1.5).Set("Y", 3))
 	snapshot := func() []uint16 {
@@ -40,7 +57,7 @@ func FuzzWritePoint(f *testing.F) {
 		return slices.Clone(srv.image)
 	}
 
-	f.Fuzz(func(t *testing.T, model uint8, name string, kind uint8, i int64, x float64, s string, data []byte) {
+	f.Fuzz(func(t *testing.T, model uint8, name string, kind uint8, i int64, x float64, s string, data []byte, cut bool) {
 		if err := srv.SetValues(0, ctlValues()); err != nil {
 			t.Fatal(err)
 		}
@@ -74,7 +91,16 @@ func FuzzWritePoint(f *testing.F) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		if cut {
+			proxy.killAll()
+		}
 		p, err := dev.WritePoint(ctx, inst, name, value)
+		if err != nil && linkLost(err) {
+			if !reflect.DeepEqual(before, snapshot()) {
+				t.Fatalf("WritePoint(%q, %#v) lost the connection (%v) and changed the device", name, value, err)
+			}
+			p, err = dev.WritePoint(ctx, inst, name, value)
+		}
 		after := snapshot()
 		if err != nil {
 			if !errors.Is(err, ErrPointNotWritable) && !errors.Is(err, ErrPointNotFound) && !errors.Is(err, ErrEncode) && !isException(err) {
@@ -109,4 +135,11 @@ func FuzzWritePoint(f *testing.F) {
 			t.Fatalf("WritePoint(%q, %#v) reports %#v, the device holds %+v", name, value, p.RawValue, held)
 		}
 	})
+}
+
+// linkLost reports whether err is the error of a connection that is gone,
+// which go-modbus returns as is; its next request dials a new one.
+func linkLost(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
