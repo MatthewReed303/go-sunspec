@@ -77,6 +77,25 @@ func startModbusMax(t testing.TB, handler modbus.RequestHandler, maxClients uint
 	return addr, ms
 }
 
+// asNextClient runs fn with a new client of addr, a server whose client
+// limit is one, until the server has freed the slot of the connection before
+// it: until then it closes each new connection at once. It returns fn's
+// error once fn got an answer, or the last one when callbackTimeout passed.
+func asNextClient(t *testing.T, addr string, fn func(*modbus.Client) error) error {
+	t.Helper()
+	deadline := time.Now().Add(callbackTimeout)
+	for {
+		c := dial(t, addr, callbackTimeout)
+		err := fn(c)
+		_ = c.Close()
+		var ex *modbus.ExceptionError
+		if err == nil || errors.As(err, &ex) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // TestE2EServerRefuseAllSweep: with OnWrite and OnRead refusing everything,
 // every writable point of every model of the registry, as served, written
 // with FC 16 (and FC 06 where it is one register), and every model read, is
@@ -320,12 +339,13 @@ func TestServerDecisionDoesNotReturn(t *testing.T) {
 			}
 			// The connection's slot is free: a second client is served, and
 			// the decision, asked again, now allows.
-			second := dial(t, addr, callbackTimeout)
-			if tc.write {
-				err = second.WriteRegisters(ctx, 1, rw[0], []uint16{44})
-			} else {
-				_, err = second.ReadRegisters(ctx, 1, rw[0], 1, modbus.HoldingRegister)
-			}
+			err = asNextClient(t, addr, func(second *modbus.Client) error {
+				if tc.write {
+					return second.WriteRegisters(ctx, 1, rw[0], []uint16{44})
+				}
+				_, err := second.ReadRegisters(ctx, 1, rw[0], 1, modbus.HoldingRegister)
+				return err
+			})
 			if err != nil {
 				t.Fatalf("second client: %v", err)
 			}
@@ -546,8 +566,12 @@ func TestServerEventCannotChangeTheOutcome(t *testing.T) {
 		t.Fatal("write with an OnEvent that calls Goexit was answered")
 	}
 	_ = client.Close()
-	second := dial(t, addr, callbackTimeout)
-	regs, err := second.ReadRegisters(ctx, 1, rw[0], 1, modbus.HoldingRegister)
+	var regs []uint16
+	err := asNextClient(t, addr, func(second *modbus.Client) error {
+		var err error
+		regs, err = second.ReadRegisters(ctx, 1, rw[0], 1, modbus.HoldingRegister)
+		return err
+	})
 	if err != nil || regs[0] != 34 {
 		t.Fatalf("second client reads %v, %v; want 34, the write stored before the observer ran", regs, err)
 	}
