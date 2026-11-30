@@ -817,7 +817,7 @@ func TestChaosChainChanges(t *testing.T) {
 		start := env.shim.reads.Load()
 		env.shim.setFilter(func(addr, quantity uint16, regs []uint16, err error) ([]uint16, error) {
 			if env.shim.reads.Load()-start > after {
-				return to.srv.read(addr, quantity)
+				return to.srv.read(context.Background(), &access{addr: addr, quantity: quantity})
 			}
 			return regs, err
 		})

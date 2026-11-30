@@ -1,5 +1,52 @@
 # go-sunspec Releases
 
+## v0.13.0
+
+**Date:** 2026-11-30
+**Previous release:** v0.12.3
+
+Decision points and security-relevant facts at the SunSpec layer, as otfabric/engineering policy 1.7 asks (SEC-R02, OBS-R02): a `Server` decides reads and writes by model and point, a `Device` decides what it writes, and both report what happened as typed values. Built on go-modbus v1.24.0. The policy pin moves to 1.7.
+
+All exported changes are additions. One behaviour of `ServerOptions.OnWrite` changes; it is listed under Breaking.
+
+### Breaking
+
+- **An `OnWrite` that allows after the request's context was cancelled while it ran has refused.** The write does not take effect and the client is answered with exception 4 (`modbus.ErrServerDeviceFailure`), which go-modbus does not send after a stop or a close. go-modbus cancels the context when the client disconnects, when the server stops (`Shutdown`, `Stop`, the end of `Serve`'s context, an `OnWrite` that calls `Stop` itself) and when the application closes the connection (`CloseConnection`). Up to v0.12.3 such a write took effect after the operator had stopped the server. A write whose context was already done when `OnWrite` was called (the client sent it and left) is decided as before. Consumer assessment: sunspecctl's `serve` uses `OnWrite` only to keep the write and returns nil at once, so it is affected only when a client leaves in that instant, and then the write is no longer stored and no longer printed; sunspec-explorer and sunspec-interop do not use `OnWrite`. No option restores the old behaviour: it stored a write after the event that ends its decision. An `OnWrite` that wants its write stored returns before it stops the server.
+
+### Added
+
+- `ServerOptions.OnRead`: the model-level decision point for reads, asked after the `Server`'s own checks with a `ServerRead` (client address and role, unit ID, function code, range, and the models the range covers as `ServerModelRef`), before any register is returned; for an application that serves the common model 1, or any other, to some clients only. It refuses with the Modbus exception it returns.
+- `ServerOptions.OnEvent` with `ServerEvent`, `ServerEventKind` and `ServerRefusal`: every client write the `Server` stored and every read or write it refused, with the reason (another unit, its own address checks, a read-only point among them, a decision's error, a decision that did not return, a late decision, a model that changed), the client, the request, the models and the decoded points. "Applied" means stored, not answered.
+- `ServerWrite.ClientRole`: the role of the client certificate go-modbus verified on `tcp+tls`, so that `OnWrite` can decide by a verified role instead of an address.
+- `Device.AuthorizeWrite` with `PointWrite` and `ErrWriteRefused`: the decision point for what a client writes, by model and point, asked by `WritePoint` with the encoded write immediately before it is sent. A refusal, a panic or an allow after the context ended sends nothing.
+- `Device.OnWriteEvent` with `WriteEvent` and `WriteEventKind`: what happened to each `WritePoint`: not sent and why, acknowledged by the device, or failed after it was handed to the client.
+- `DiscoveryResult.Anomalies` with `DiscoveryAnomaly` and `DiscoveryAnomalyKind`: the discovery warnings as typed values, models without a schema and a chain cut off at `MaxModels`.
+- `devicefile.ServerOptions.OnRead` and `OnEvent`, passed on to the device `File.Server` builds.
+
+### Changed
+
+- Built on go-modbus v1.24.0 (was v1.23.0) (go-modbus RELEASE.md, v1.24.0). A `Server` behind a go-modbus server gets its fixes: an `OnWrite` that calls `runtime.Goexit` now has its connection closed and its `MaxClients` slot freed (it held them until `Stop`), and the close is reported with `CloseCallbackExited`. Its behaviour changes apply through `Serve`: requests already read but not yet dispatched when the server stops or the connection is closed are not dispatched, and a `ServerConfig.Authorizer` that allows after a stop refuses. Its additions (`ConfigureTLS`, `Server.CloseConnection`, `MetricsExtensions`) reach `Serve` through `modbus.ServerConfig` and `modbus.Config`. A `Device` reads with FC 03 and 04 and writes with FC 16 only; none of the client changes affect it.
+- `ServerOptions.OnWrite` documents its contract as a decision point: the goroutine, what the client holds meanwhile, the context and what ends a pending decision, its kind (supplemental), what it grants (one write), and that a `runtime.Goexit` refuses. The `Server` documentation says which layer decides what: go-modbus the connection and the Modbus request, the `Server` the model and the points.
+- The policy pin is 1.7 (`.otfabric/policy.yaml`, otfabric-policy v1.7.0 in `docs.yml`).
+
+### Tests
+
+- `TestE2EServerRefuseAllSweep`: with `OnWrite` and `OnRead` refusing everything, every writable point of every registry model as served is written with FC 16 (and FC 06 where it is one register) and every model read, over loopback: each refused with the decision's exception, each decision asked once per request, each refusal reported, the device map unchanged.
+- `TestE2EServerFunctionCodeSweep`: function codes 0 to 255 as raw frames; only FC 03 reaches `OnRead` and only FC 06 and 16 `OnWrite`, no normal answer, nothing changes.
+- `TestE2EWritePointRefuseAllSweep`: with `AuthorizeWrite` refusing, no `WritePoint` of any top-level `RW` point of any registry model reaches the device.
+- `TestServerDecisionDoesNotReturn` and `TestWritePointAuthorizeDoesNotReturn`: a decision that panics or calls `runtime.Goexit` refuses, the slot is freed (`MaxClients: 1`) and the next client or call is served.
+- `TestServerDecisionEndsWithItsContext` and `TestWritePointAuthorizeLate`: a decision that allows after the client left, after the server stopped, after it stopped the server itself, after the call's context ended or after the client was closed refuses; one asked with a context already done stands.
+- `TestServerEvents`, `TestServerEventsOfTheServerAlone`, `TestServerEventCannotChangeTheOutcome`, `TestWritePointEvents`, `TestDiscoveryAnomalies`: each fact from a real exchange with its kind and reason; a panicking or exiting observation changes no outcome.
+- `TestServerDecisionInputs`, `TestServerDecisionModelsOfARead`, `TestWritePointAuthorizeInput`: what a decision is given, and that changing it changes nothing.
+- `TestServerHotPathAllocationBudget`: with nothing configured a read allocates 1 (its answer), a refused read 0 and a write 31, as v0.12.3 (go1.27.4).
+- `TestServerOptionsCallbacks` and `devicefile.TestServerOptions`: no callback of `sunspec.ServerOptions` is dropped by `devicefile`.
+
+### Documentation
+
+- SECURITY.md: the two layers that decide, the identities and how they are established, the facts; the client's write decision and what the client trusts. LIMITATIONS.md: what ends a decision and how that differs from go-modbus's `Authorizer`, the missing go-modbus keys in events, what is not reported, no read decision on the client, decoder warnings as text. OBSERVABILITY.md: the facts and the stage each names. API.md, ERRORS.md, TESTING.md, README.md, docs/FEATURE-STATUS.md and docs/api updated.
+
+---
+
 ## v0.12.3
 
 **Date:** 2026-11-23

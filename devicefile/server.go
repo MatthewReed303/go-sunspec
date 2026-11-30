@@ -234,6 +234,13 @@ type ServerOptions struct {
 	// accepts, before it takes effect, and can refuse it; see
 	// sunspec.ServerOptions.
 	OnWrite func(ctx context.Context, w *sunspec.ServerWrite) error
+	// OnRead, when not nil, is called for every client read the device
+	// accepts, before any register is returned, and can refuse it; see
+	// sunspec.ServerOptions. Since v0.13.0.
+	OnRead func(ctx context.Context, r *sunspec.ServerRead) error
+	// OnEvent, when not nil, receives the writes the device stored and the
+	// requests it refused; see sunspec.ServerOptions. Since v0.13.0.
+	OnEvent func(sunspec.ServerEvent)
 }
 
 // Server builds the device the file describes, which validates every value
@@ -260,6 +267,8 @@ func (f *File) Server(opts *ServerOptions) (*sunspec.Server, error) {
 		SilentToOtherUnits: opts.SilentToOtherUnits,
 		RegType:            opts.RegType,
 		OnWrite:            opts.OnWrite,
+		OnRead:             opts.OnRead,
+		OnEvent:            opts.OnEvent,
 	}
 	if f.UnitID != nil {
 		so.UnitID = *f.UnitID

@@ -179,6 +179,36 @@ func TestServerOptions(t *testing.T) {
 		t.Errorf("writes = %+v", writes)
 	}
 
+	// The read decision and the events are passed on as well: every callback
+	// of sunspec.ServerOptions has a field here.
+	var reads []*sunspec.ServerRead
+	var events []sunspec.ServerEvent
+	srv = mustServer(t, exampleDevice, &ServerOptions{
+		OnRead: func(_ context.Context, r *sunspec.ServerRead) error {
+			reads = append(reads, r)
+			return modbus.ErrIllegalDataAddress
+		},
+		OnEvent: func(e sunspec.ServerEvent) { events = append(events, e) },
+	})
+	common := srv.Models()[0].StartAddress
+	if _, err := srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 3, Addr: common, Quantity: 4}); !errors.Is(err, modbus.ErrIllegalDataAddress) {
+		t.Errorf("read refused by OnRead: %v", err)
+	}
+	if len(reads) != 1 || len(reads[0].Models) != 1 || reads[0].Models[0].ID != 1 ||
+		len(events) != 1 || events[0].Refusal != sunspec.RefusedByDecision {
+		t.Errorf("reads %+v, events %+v", reads, events)
+	}
+	ty, own := reflect.TypeFor[sunspec.ServerOptions](), reflect.TypeFor[ServerOptions]()
+	for i := range ty.NumField() {
+		f := ty.Field(i)
+		if f.Type.Kind() != reflect.Func {
+			continue
+		}
+		if g, ok := own.FieldByName(f.Name); !ok || g.Type != f.Type {
+			t.Errorf("sunspec.ServerOptions.%s has no counterpart in devicefile.ServerOptions", f.Name)
+		}
+	}
+
 	// The other options are passed on.
 	srv = mustServer(t, exampleDevice, &ServerOptions{RegType: modbus.InputRegister, SilentToOtherUnits: true})
 	if srv.RegType() != modbus.InputRegister || srv.UnitID() != 3 {

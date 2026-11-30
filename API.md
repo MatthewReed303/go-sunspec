@@ -88,7 +88,9 @@ client, err := modbus.New(modbus.Config{
 })
 ```
 
-Retries, timeouts, pooling, and logging behave exactly as documented by go-modbus.
+Retries, timeouts, pooling, and logging behave exactly as documented by go-modbus. What this package reports itself, at the SunSpec layer, is in
+[OBSERVABILITY.md](OBSERVABILITY.md): `DiscoveryResult.Anomalies`,
+`Device.OnWriteEvent` and `ServerOptions.OnEvent`, as typed values.
 
 ## Detection and discovery
 
@@ -105,6 +107,19 @@ The chain walk stops, without error, after `MaxModels` headers (256 by
 default). When it has not reached the end marker by then,
 `Device.Discovery.Warnings` says so ("model chain not terminated"): the device
 has more models, or what was walked is not a model chain.
+
+`Device.Discovery.Anomalies` (since v0.13.0) holds the same notes as typed
+values, for an application that monitors devices without parsing warnings: an
+`AnomalyNoSchema` for each model whose ID the registry does not know (index,
+ID and address) and an `AnomalyChainNotTerminated` for a walk cut off at
+`MaxModels`. What stops the walk is an error, not an anomaly:
+`ErrModelChainInvalid` for a chain the address space cannot hold (a model that
+runs past address 65535, a zero-length model), `ErrModelChainLimitExceeded`
+beyond `MaxAddressSpan`, and no partial `Device` is returned. Model IDs,
+lengths and scale factors come from the device and are bounded, not trusted:
+the walk reads at most `MaxModels` headers at strictly increasing addresses
+and cannot loop; a model is read with the length discovery found, and a
+changed header fails with `ErrModelChanged`.
 
 ## Device reads
 
@@ -183,6 +198,41 @@ if errors.Is(err, sunspec.ErrPointNotWritable) {
 Before v0.11.0 such a value was stored unscaled (75 here) and `WritePoint`
 returned nil. A literal scale factor of the schema is always usable. See
 [SPECIFICATIONS.md](SPECIFICATIONS.md#scale-factors).
+
+#### Deciding what a client writes
+
+`Device.AuthorizeWrite` (since v0.13.0) is the one place where an application
+decides, by model and point, what this client writes: a component that may set
+`WMaxLimPct` of model 123 and nothing else, or a dry run that logs the encoded
+write and refuses it. go-modbus's `AllowedFunctionCodes` decides by function
+code only; this decides what only go-sunspec knows.
+
+```go
+dev.AuthorizeWrite = func(ctx context.Context, w *sunspec.PointWrite) error {
+    if w.ModelID == 123 && w.Point == "WMaxLimPct" {
+        return nil
+    }
+    return fmt.Errorf("model %d point %s is not written by this component", w.ModelID, w.Point)
+}
+```
+
+| Question | Answer |
+|---|---|
+| When it is asked | By `WritePoint`, after its own checks, its read of the model and the encoding, immediately before the FC 16 request; once per call. Nothing else in the package writes |
+| What it is given | `PointWrite`: unit ID, model ID and address, point name, the value as given, the registers and address the request carries, and the point as read before. A copy: changing it changes nothing that is sent |
+| What a refusal does | `WritePoint` returns an error matching `ErrWriteRefused` that wraps the one returned; nothing is sent |
+| Which goroutine, which context | The caller's, with `WritePoint`'s context; it may block. It has no deadline of its own |
+| A decision that fails | A panic is recovered and refuses. A nil returned after the context ended refuses (`ErrWriteRefused` wrapping the context's error). A `runtime.Goexit` ends the caller's goroutine with nothing sent; the `Device` holds no lock and stays usable |
+| Kind | Supplemental: it can only refuse what `WritePoint`'s checks allow, and the client's `AllowedFunctionCodes` still applies after it |
+| What it grants | One write; the next `WritePoint` asks again |
+
+`Device.OnWriteEvent` receives one `WriteEvent` per `WritePoint` call: the
+write not sent and why (`WriteNotSent`), acknowledged by the device
+(`WriteAcknowledged`, a normal response; what the device did is what
+`WritePoint`'s read-back returns), or failed after it was handed to the client
+(`WriteFailed`: an exception, or a transport error after which it is not known
+whether the device applied it). It runs on the caller's goroutine just before
+`WritePoint` returns; a panic in it is recovered and changes nothing.
 
 ### Reading several models
 
@@ -458,7 +508,8 @@ a write takes effect with the write decoded:
 
 ```go
 type ServerWrite struct {
-    ClientAddr string
+    ClientAddr string         // network address, as go-modbus reports it
+    ClientRole string         // role of the verified client certificate on tcp+tls (since v0.13.0)
     ModelIndex int
     ModelID    uint16
     Address    uint16         // first register written
@@ -484,9 +535,63 @@ with the `Server` locked and must not call its methods.
 | Which `Server` methods may it call | All of them. `UnitID`, `BaseAddress`, `RegType` and `Models` never wait; `Model` returns the model as it is before the write. An update of the model being written (`SetPoint`, `SetValues`, `Update`, `SetRegisters`) makes the write fail, see the next row |
 | When does the write take effect | When `OnWrite` returns nil and the model has not changed since the write was checked. When another client write or an update changed that model in between, the write is refused with `modbus.ErrServerDeviceFailure` (exception 4) and nothing changes: `OnWrite` may then have seen a write that did not take effect. Changes of other models do not matter |
 | May it change the `ServerWrite` | Yes, to no effect: `Registers`, `Points` and `Model` (its `RawRegisters` included) are copies that belong to `OnWrite`. What is stored is what the client wrote |
-| What a panic does | Behind a go-modbus server (`Serve`, `modbus.NewServer`), go-modbus v1.23.0 recovers it, logs it with its stack at error level and answers exception 4; the write does not take effect and the `Server` keeps serving. A direct caller of `HandleHoldingRegisters` gets the panic |
+| What a panic or `runtime.Goexit` does | Behind a go-modbus server (`Serve`, `modbus.NewServer`), go-modbus recovers a panic, logs it with its stack at error level and answers exception 4; after a `runtime.Goexit` go-modbus v1.24.0 closes the connection and frees its slot. The write does not take effect, it is reported to `OnEvent` as `RefusedDecisionFailed`, and the `Server` keeps serving. A direct caller of `HandleHoldingRegisters` gets the panic |
+| What the client holds meanwhile | Its connection, its go-modbus `MaxClients` slot and per-host count, and the requests it sent after this one, which wait |
+| What ends a pending decision | The request's context: cancelled when the client disconnects, the server stops (`Shutdown`, `Stop`, the end of `Serve`'s context) or the application closes the connection (`modbus.Server.CloseConnection`). An `OnWrite` that returns nil after it was cancelled while `OnWrite` ran has refused: exception 4, nothing changes, `RefusedDecisionEnded` (since v0.13.0; before, the write took effect). A write whose context was already done when `OnWrite` was called, one the client sent before it left, is decided as go-modbus serves it: the answer stands. This differs from go-modbus's `ServerConfig.Authorizer`, which a client that leaves does not end: the `Server` is told only that its context ended, not why |
+| Kind | Supplemental: it runs after the `Server`'s checks (and after go-modbus's `Authorizer`) and can only refuse |
+| What it grants | One write; the next one is asked again |
+| When it calls `Stop` or `Shutdown` | The stop cancels the context of every connection, its own included, so a write it then allows has refused (`RefusedDecisionEnded`); go-modbus does not answer it |
 
 A `Server` without `OnWrite` applies a write in one step, as before.
+
+### Reads, and the two layers that decide
+
+`OnRead` (since v0.13.0) is asked about every read that passed the `Server`'s
+own checks (unit ID, register type, range inside the map), before a register
+is returned: the place to serve the common model 1, or any other, to some
+clients only. It gets a `ServerRead` (client address and role, unit ID,
+function code, range, and the models the range covers by index and ID) and
+refuses with the Modbus exception it returns (`modbus.ErrIllegalDataAddress`,
+the answer the `Server` gives for an address it does not serve). It has the
+contract of `OnWrite` above: goroutine, context, a late allow, a panic or a
+`runtime.Goexit` all behave the same, and it grants one read.
+
+| Layer | Decides | Where |
+|---|---|---|
+| go-modbus | the connection: address, verified TLS peer | `ServerConfig.AllowClient`, `ConnectionAuthorizer`, `ConfigureTLS` |
+| go-modbus | the Modbus request: function code, unit ID, register range, client role | `ServerConfig.Authorizer` |
+| go-sunspec | the SunSpec meaning: which model and points are read or written | `ServerOptions.OnRead`, `OnWrite` |
+
+The go-modbus decisions run first; `Serve` and `modbus.NewServer` take the
+whole `modbus.ServerConfig`, so all of them are available. A request of holding
+or input registers reaches the device map only through `OnRead` or `OnWrite`;
+coils, discrete inputs and every other function code are refused with exception
+1, by the `Server` or by go-modbus.
+
+### Events
+
+`OnEvent` (since v0.13.0) receives a `ServerEvent` for every write the
+`Server` stored (`ServerWriteApplied`) and every read or write it refused
+(`ServerReadRefused`, `ServerWriteRefused`), with a `ServerRefusal` that says
+by what: `RefusedUnit`, `RefusedAddress` (its own checks, a read-only point
+among them), `RefusedByDecision`, `RefusedDecisionFailed`,
+`RefusedDecisionEnded`, `RefusedModelChanged`. An event carries the client's
+address and role, the request's unit ID, function code and range, the models
+the range covers, and for a write that passed the checks the points it
+covers, decoded. "Applied" means stored in the served registers: the answer is
+go-modbus's to write, and the client may never receive it. Reads that are
+served are not reported; go-modbus reports every request. go-modbus gives a
+handler no `ConnectionID` or `RequestSeq`, so an event is joined to the
+go-modbus facts by the client's address and the order of the connection's
+requests.
+
+`OnEvent` is called synchronously on the goroutine that serves the request,
+after the outcome is decided and before go-modbus writes the answer: the next
+request of the connection waits for it, so it must return at once; an
+application that forwards events owns the queue. A panic in it is recovered
+and ignored, and it cannot change the outcome. With none of `OnWrite`,
+`OnRead` and `OnEvent` set, a read allocates its answer and nothing more
+(`TestServerHotPathAllocationBudget`).
 
 ### Updates
 
@@ -778,7 +883,12 @@ including the ID and L registers.
 - `DecodedModel`, `DecodedGroup`, `DecodedPoint`
 - `DecodeError` — typed decode failure (see ERRORS.md)
 - `Values`, `EncodeError` — values for encoding, typed encode failure
+- `PointWrite`, `ErrWriteRefused` — what `Device.AuthorizeWrite` decides, and its refusal (since v0.13.0)
+- `WriteEvent`, `WriteEventKind` — what happened to a `WritePoint` (since v0.13.0)
+- `DiscoveryAnomaly`, `DiscoveryAnomalyKind` — typed discovery notes (since v0.13.0)
 - `Server`, `ServerOptions`, `ServerModel`, `ServerWrite` — a served device
+- `ServerRead`, `ServerModelRef` — what `ServerOptions.OnRead` decides (since v0.13.0)
+- `ServerEvent`, `ServerEventKind`, `ServerRefusal` — the facts of a served device (since v0.13.0)
 - `ReadFunctionCodes` — the function codes of a read-only client
 - `devicefile.File`, `Model`, `Group`, `Points`, `Point` — a device file;
   `devicefile.SyntaxError`, `ModelError` — its typed errors

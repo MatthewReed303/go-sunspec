@@ -1,6 +1,6 @@
 # Support and feature matrix
 
-What go-sunspec supports and how it is tested. Status: v0.11.0. API contract: [API.md](../API.md). Out of scope and unverified: [LIMITATIONS.md](../LIMITATIONS.md).
+What go-sunspec supports and how it is tested. Status: v0.13.0. API contract: [API.md](../API.md). Out of scope and unverified: [LIMITATIONS.md](../LIMITATIONS.md).
 
 None of this is a conformance claim: nothing is certified.
 
@@ -8,7 +8,7 @@ None of this is a conformance claim: nothing is certified.
 
 | go-sunspec | Go | go-modbus | Models | Supported |
 |---|---|---|---|---|
-| **v0.11.0** | 1.26 or later (CI: 1.26 and 1.27) | v1.16.0 | 112, snapshot of sunspec/models ([commit and checksums](../models/README.md)) | **yes** |
+| **v0.13.0** | 1.26 or later (CI: 1.26 and 1.27) | v1.24.0 | 112, snapshot of sunspec/models ([commit and checksums](../models/README.md)) | **yes** |
 
 ## 2. Platforms
 
@@ -29,4 +29,6 @@ CI runs on Linux only (`ubuntu-latest`): amd64 on every pull request, and the te
 | Writes: function codes 06, 16 | ◐ `WritePoint`: one top-level `RW` point, FC 16 only | ✅ whole `RW` points | ✅ chaos, fuzz, interop |
 | Function codes 22, 23; coils and discrete inputs | — | — | n/a |
 | Device files (`devicefile`) | n/a | ✅ | fuzz |
+| Decision points by model and point | ✅ `Device.AuthorizeWrite` (writes; reads change nothing) | ✅ `ServerOptions.OnWrite`, `OnRead` | ✅ refuse-all sweeps |
+| Security-relevant facts as typed values | ✅ `Device.OnWriteEvent`, `DiscoveryResult.Anomalies` | ✅ `ServerOptions.OnEvent` | ✅ |
 | Polling, subscription, caching | — | — | n/a |

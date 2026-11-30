@@ -27,6 +27,7 @@ What go-sunspec does not do, and what has not been verified. For the API contrac
 - String points are returned byte for byte as the device sends them, after trimming trailing NULs and spaces: control and escape characters and invalid UTF-8 are not removed. Escape them before showing them on a terminal. `devicefile.Capture` and `FromDecoded` describe a model with a string point that is not valid UTF-8 by its registers, since JSON cannot hold such a string. A group that does not fit the registers, or registers left over, is a warning, not an error.
 - There is no polling, subscription or caching: every read goes to the device. Timing is that of the Modbus client and the device; nothing here is real-time.
 - Transport, retries, logging, metrics and connection lifecycle belong to the injected `*modbus.Client`.
+- `Device.AuthorizeWrite` decides `WritePoint`, the only write; the reads have no decision point of their own, since they change nothing (go-modbus's `AllowedFunctionCodes` and dialer decide what and where the client reads). `WritePoint`'s read-back returns what the device reports; it does not compare it with what was written. `DecodedModel.Warnings` are text: the decoder's notes about a model (a group that does not fit, registers left over, a scale factor out of range) have no typed counterpart beyond the points themselves (`ScaledValue` nil, `SFRawValue`).
 
 ## Serving
 
@@ -36,6 +37,10 @@ What go-sunspec does not do, and what has not been verified. For the API contrac
 - `ServerOptions.OnWrite` judges a write before it takes effect, without the `Server`'s lock held. When the model changes while it runs, the write is refused with exception 4: `OnWrite` has then seen a write that did not take effect, and is not told. An `OnWrite` that acts on what it sees (forwards it, records it) has to allow for that.
 - The function given to `Update` can be called more than once for one update, so it cannot count calls or do something that must happen once.
 - `Serve` gives connections five seconds to end when its context is done. A request still being served then (an `OnWrite` that does not return) is not waited for: `Serve` returns an error matching `context.DeadlineExceeded`, and that request's goroutine ends when the callback returns.
+- `ServerOptions.OnWrite` and `OnRead` end with the request's context, which go-modbus cancels when the client leaves, the server stops or the connection is closed: the `Server` cannot tell these apart, so a decision pending when the client leaves is refused too, unlike go-modbus's own `ServerConfig.Authorizer`, which a client that leaves does not end. A request whose context was already done when it was dispatched (the client sent it and left) is decided and served as go-modbus serves it.
+- A `ServerEvent` carries no go-modbus `ConnectionID` or `RequestSeq`: go-modbus does not give them to a request handler. It is joined to the go-modbus facts by the client's address and role and the order of a connection's requests.
+- Requests the `Server` serves are not reported to `ServerOptions.OnEvent`, only refusals and stored writes; go-modbus reports every request. Requests the `Server` never sees (coils, discrete inputs, function codes 22, 23 and others, which go-modbus or the `Server` refuse with exception 1, and what go-modbus's `Authorizer` refuses) are go-modbus's to report.
+- Decisions grant one request. There is no decision point for a connection at the SunSpec layer: that is go-modbus's (`ServerConfig.AllowClient`, `ConnectionAuthorizer`, and `CloseConnection` on the `modbus.Server`).
 - Modbus has no authentication of its own: see [SECURITY.md](SECURITY.md).
 
 ## Memory

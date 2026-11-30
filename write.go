@@ -50,12 +50,33 @@ var ErrPointNotWritable = errors.New("sunspec: point not writable")
 // symbol name and a list of bitfield symbol names are raw values, never
 // scaled, and are written whatever the scale factor as well.
 //
+// When Device.AuthorizeWrite is set, it is asked right before the write is
+// sent, and a refusal fails WritePoint with ErrWriteRefused, nothing sent.
 // A client built with AllowedFunctionCodes: ReadFunctionCodes() cannot
-// write: WritePoint then fails with modbus.ErrFunctionCodeNotAllowed.
+// write: WritePoint then fails with modbus.ErrFunctionCodeNotAllowed. When
+// Device.OnWriteEvent is set, it receives what happened to the write.
 func (d *Device) WritePoint(ctx context.Context, inst ModelInstance, name string, value any) (*DecodedPoint, error) {
 	if d == nil || d.Client == nil {
 		return nil, errNilClient
 	}
+	ev := &WriteEvent{
+		Kind: WriteNotSent, UnitID: d.UnitID, ModelID: inst.Header.ID, ModelAddress: inst.Header.StartAddress, Point: name,
+	}
+	if d.OnWriteEvent != nil {
+		// Deferred, so that it is reported when AuthorizeWrite calls
+		// runtime.Goexit too.
+		defer d.emitWrite(ev)
+	}
+	p, err := d.writePoint(ctx, inst, name, value, ev)
+	if err != nil && ev.Kind == WriteNotSent && ev.Err == nil {
+		ev.Err = err
+	}
+	return p, err
+}
+
+// writePoint is WritePoint for a Device with a client; it records in ev
+// what happened to the write.
+func (d *Device) writePoint(ctx context.Context, inst ModelInstance, name string, value any, ev *WriteEvent) (*DecodedPoint, error) {
 	if d.RegType == modbus.InputRegister {
 		return nil, fmt.Errorf("%w: model %d is served in input registers", ErrPointNotWritable, inst.Header.ID)
 	}
@@ -110,7 +131,8 @@ func (d *Device) WritePoint(ctx context.Context, inst ModelInstance, name string
 		return nil, fmt.Errorf("%w: model %d encodes to %d registers, the device has %d",
 			ErrPointNotWritable, inst.Header.ID, len(regs), int(inst.Header.Length)+2)
 	}
-	if err := d.Client.WriteRegisters(ctx, d.UnitID, mustUint16(int(inst.Header.StartAddress)+offset), regs[offset:offset+size]); err != nil {
+	addr := mustUint16(int(inst.Header.StartAddress) + offset)
+	if err := d.sendWrite(ctx, inst, name, value, dm.Point(name), addr, regs[offset:offset+size], ev); err != nil {
 		return nil, fmt.Errorf("sunspec: write %s of model %d: %w", name, inst.Header.ID, err)
 	}
 	return d.ReadPoint(ctx, inst, name)

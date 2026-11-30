@@ -28,7 +28,7 @@ Use it to build solar monitoring, energy-management (EMS), data-logging, DER-int
 - **Offline decoding and encoding** — `DecodeModel` decodes a register slice with no I/O, and `EncodeModel` builds one from point values: useful for captures, simulators and tests.
 - **Serve a device** — `Server` lays out a model chain from values given by point name, serves it through go-modbus, accepts client writes to writable points and lets you change values while it runs.
 - **Write controls by name** — `Device.WritePoint` sets one read-write point (a power limit, an enable flag) in engineering units or by symbol name: it applies the device's current scale factor, writes only that point's registers and reads it back. Points the model defines as read-only are refused before anything is sent.
-- **Read-only when you want it** — Everything except `WritePoint` sends two Modbus function codes, Read Holding Registers and Read Input Registers. `ReadFunctionCodes()` hands them to a go-modbus client that then refuses everything else, `WritePoint` included, before it is sent.
+- **Read-only when you want it** — Everything except `WritePoint` sends two Modbus function codes, Read Holding Registers and Read Input Registers. `ReadFunctionCodes()` hands them to a go-modbus client that then refuses everything else, `WritePoint` included, before it is sent. `Device.AuthorizeWrite` restricts writes by model and point instead (since v0.13.0).
 - **Device files** — Package [`devicefile`](#device-files) reads and writes a SunSpec device as a JSON file: capture a real device, edit it, serve it again. The format has a JSON Schema.
 - **A CLI built on it** — [`sunspecctl`](https://github.com/otfabric/sunspecctl) detects, lists, reads and polls SunSpec devices, with table or JSON output, and serves simulated devices from a file.
 
@@ -421,7 +421,7 @@ err = srv.SetPoint(1, "W", 4350) // model at index 1 of the chain
 - **Values** — A point takes its engineering value; the encoder divides by 10^scale factor and rounds to the nearest integer, halves away from zero. The scale factor is the value you give for the `sunssf` point. A point you do not set is served as "not implemented". A value that does not fit its type after scaling is an error (`ErrValueOutOfRange`), never wrapped or clamped.
 - **Groups** — `Values.Add("module", ...)` adds an instance of a repeating group; count points such as `NPt` are filled in from the number of instances. Nested groups nest.
 - **Updates** — `SetPoint`, `SetValues`, `Update` (several points, nested ones, in one atomic step) and `SetRegisters` are safe while the device is served. A read of a model in a single Modbus request never sees half an update. The layout is fixed: an update cannot change a model's length. The function given to `Update` runs without the `Server`'s lock held and is called again when the model changed while it ran (since v0.11.0), so it must do nothing but change the values it is given ([API.md](API.md#updates)).
-- **Client writes** — Clients can write (FC 6 and 16) points whose SunSpec access is `RW`. Read-only points, headers, the marker, count points, parts of a point and unmapped addresses are refused with exception 2. `ServerOptions.OnWrite` sees every write, decoded, before it takes effect and can refuse it. It runs without the `Server`'s lock held (since v0.11.0), so it may block and call the `Server`'s methods; a write whose model changed meanwhile is refused with exception 4 ([API.md](API.md#the-onwrite-contract)).
+- **Client writes** — Clients can write (FC 6 and 16) points whose SunSpec access is `RW`. Read-only points, headers, the marker, count points, parts of a point and unmapped addresses are refused with exception 2. `ServerOptions.OnWrite` sees every write, decoded, before it takes effect and can refuse it. It runs without the `Server`'s lock held (since v0.11.0), so it may block and call the `Server`'s methods; a write whose model changed meanwhile is refused with exception 4 ([API.md](API.md#the-onwrite-contract)). `ServerOptions.OnRead` decides reads the same way, by model, and `ServerOptions.OnEvent` reports every write stored and every request refused, with the reason (since v0.13.0; [API.md](API.md#reads-and-the-two-layers-that-decide)).
 - **Without I/O** — `EncodeModel(schema, values)` returns the registers of one model, and `DecodedModel.Values()` turns a decoded model back into values: `EncodeModel` and `DecodeModel` are each other's inverse.
 
 Full contract: [API.md](API.md#serving). There is no authentication in Modbus: see [SECURITY.md](SECURITY.md) before you listen on a network.
@@ -606,7 +606,7 @@ not been verified, is in [LIMITATIONS.md](LIMITATIONS.md).
 ## Requirements
 
 - Go 1.26+
-- [otfabric/go-modbus](https://github.com/otfabric/go-modbus) v1.23.0+
+- [otfabric/go-modbus](https://github.com/otfabric/go-modbus) v1.24.0+
 
 The tests of package `devicefile` validate files against its JSON Schema with [santhosh-tekuri/jsonschema](https://github.com/santhosh-tekuri/jsonschema) v6. It is a test dependency only: programs that import go-sunspec do not build it.
 
