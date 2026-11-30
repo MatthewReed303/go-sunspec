@@ -78,6 +78,9 @@ func Discover(ctx context.Context, client *modbus.Client, opts *DiscoverOptions)
 			inst.Name = fmt.Sprintf("unknown_%d", hdr.ID)
 			result.Warnings = append(result.Warnings,
 				fmt.Sprintf("model %d: no local schema definition", hdr.ID))
+			result.Anomalies = append(result.Anomalies, DiscoveryAnomaly{
+				Kind: AnomalyNoSchema, ModelIndex: len(result.Models), ModelID: hdr.ID, Address: hdr.StartAddress,
+			})
 		}
 		result.Models = append(result.Models, inst)
 	}
@@ -88,6 +91,10 @@ func Discover(ctx context.Context, client *modbus.Client, opts *DiscoverOptions)
 	if n := len(raw.Models); n > 0 && !raw.Models[n-1].IsEndModel {
 		result.Warnings = append(result.Warnings,
 			fmt.Sprintf("model chain not terminated: no end marker within the first %d models (MaxModels)", n))
+		last := raw.Models[n-1]
+		result.Anomalies = append(result.Anomalies, DiscoveryAnomaly{
+			Kind: AnomalyChainNotTerminated, ModelIndex: -1, Address: last.NextAddress,
+		})
 	}
 
 	return NewDevice(client, unitID, result), nil

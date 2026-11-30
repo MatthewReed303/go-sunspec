@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MIT
+
+package sunspec
+
+import (
+	"context"
+	"slices"
+
+	"github.com/otfabric/go-modbus"
+)
+
+// ServerRead describes a client read of a served device, as passed to
+// ServerOptions.OnRead. It is a description that belongs to OnRead: changing
+// it changes nothing the Server does. Since v0.13.0.
+type ServerRead struct {
+	// ClientAddr is the client's remote host:port as go-modbus reports it: a
+	// network address, not an authenticated identity.
+	ClientAddr string
+	// ClientRole is the role of the client's certificate on a tcp+tls
+	// connection, which go-modbus verified during the handshake; empty on
+	// tcp and for a certificate without a usable role.
+	ClientRole string
+	// UnitID is the unit ID the request is addressed to: the Server's.
+	UnitID uint8
+	// FunctionCode is modbus.FCReadHoldingRegisters or
+	// modbus.FCReadInputRegisters.
+	FunctionCode modbus.FunctionCode
+	// Address and Quantity are the registers read. The range lies inside the
+	// device map.
+	Address  uint16
+	Quantity uint16
+	// Models lists the models whose registers the read covers, header or
+	// data, in chain order. It is empty for a read of the "SunS" marker or
+	// the end marker alone.
+	Models []ServerModelRef
+}
+
+// ServerModelRef names one model of a served device's chain. Since v0.13.0.
+type ServerModelRef struct {
+	// Index is the model's position in the chain, starting at 0: the index
+	// the Server's methods take.
+	Index int
+	// ID is the model's SunSpec ID.
+	ID uint16
+}
+
+// ServerEventKind says what a ServerEvent reports. Since v0.13.0.
+type ServerEventKind uint8
+
+const (
+	// ServerWriteApplied: a client write was stored in the served registers.
+	// The answer to the client is go-modbus's to write; this is not a report
+	// that the client received it.
+	ServerWriteApplied ServerEventKind = iota + 1
+	// ServerWriteRefused: a client write was refused; nothing of it was
+	// stored. Refusal says by what.
+	ServerWriteRefused
+	// ServerReadRefused: a client read was refused; no register was
+	// returned. Refusal says by what.
+	ServerReadRefused
+)
+
+// String returns the name of the kind.
+func (k ServerEventKind) String() string {
+	switch k {
+	case ServerWriteApplied:
+		return "write applied"
+	case ServerWriteRefused:
+		return "write refused"
+	case ServerReadRefused:
+		return "read refused"
+	default:
+		return "unknown"
+	}
+}
+
+// ServerRefusal says why the Server refused a request. Since v0.13.0.
+type ServerRefusal uint8
+
+const (
+	// RefusedUnit: the request is for another unit ID, or is a broadcast
+	// (unit ID 0). It is answered with exception 0x0B, or not at all
+	// (ServerOptions.SilentToOtherUnits, broadcasts).
+	RefusedUnit ServerRefusal = iota + 1
+	// RefusedAddress: the Server's own checks refused the range: it is not
+	// wholly inside the device map, it is for the register type the map is
+	// not served in, or, for a write, it does not cover whole writable
+	// points of one model served from values and nothing else (a read-only
+	// point, a count point, a header, the marker, a model served from raw
+	// registers). Exception 2.
+	RefusedAddress
+	// RefusedByDecision: ServerOptions.OnWrite or OnRead returned an error.
+	// Err is that error.
+	RefusedByDecision
+	// RefusedDecisionFailed: OnWrite or OnRead did not return: it panicked
+	// or called runtime.Goexit. go-modbus answers a panic with exception 4
+	// and closes the connection after a Goexit. Err is nil.
+	RefusedDecisionFailed
+	// RefusedDecisionEnded: OnWrite or OnRead allowed, but the request's
+	// context was cancelled while it ran (the client left, the server
+	// stopped, the application closed the connection). Exception 4, which
+	// go-modbus does not send after a stop or a close.
+	RefusedDecisionEnded
+	// RefusedModelChanged: the model changed while OnWrite ran (another
+	// write, an update), so the write OnWrite allowed is not the one that
+	// would be stored. Exception 4.
+	RefusedModelChanged
+)
+
+// String returns the name of the refusal.
+func (r ServerRefusal) String() string {
+	switch r {
+	case RefusedUnit:
+		return "other unit"
+	case RefusedAddress:
+		return "address"
+	case RefusedByDecision:
+		return "refused by decision"
+	case RefusedDecisionFailed:
+		return "decision failed"
+	case RefusedDecisionEnded:
+		return "decision ended"
+	case RefusedModelChanged:
+		return "model changed"
+	default:
+		return "none"
+	}
+}
+
+// ServerEvent is a fact a Server reports to ServerOptions.OnEvent: a client
+// write it stored, or a client read or write it refused. Since v0.13.0.
+//
+// It is the model-level counterpart of what go-modbus reports for the same
+// request (ServerConfig.Metrics, Authorizer decisions, PDUTap). go-modbus
+// does not give a request handler its ConnectionID or RequestSeq, so a
+// ServerEvent carries the client's address and role instead, and is joined
+// to the go-modbus facts by those and by order on the connection.
+type ServerEvent struct {
+	Kind ServerEventKind
+	// Refusal says why a request was refused; zero for ServerWriteApplied.
+	Refusal ServerRefusal
+	// Err is the error the request was refused with, which go-modbus turns
+	// into the exception it answers: the Modbus exception error of the
+	// Server's own checks, the error a decision returned, or
+	// modbus.ErrServerDeviceFailure. It is nil for ServerWriteApplied and
+	// RefusedDecisionFailed.
+	Err error
+	// ClientAddr and ClientRole identify the client as in ServerRead.
+	ClientAddr string
+	ClientRole string
+	// UnitID, FunctionCode, Address and Quantity are those of the request.
+	UnitID       uint8
+	FunctionCode modbus.FunctionCode
+	Address      uint16
+	Quantity     uint16
+	// Models lists the models the request's registers cover, as in
+	// ServerRead; nil when the range is outside the device map and for
+	// RefusedUnit.
+	Models []ServerModelRef
+	// Points holds, for a write the Server's checks let through, the points
+	// it covers, decoded as they are once the write is applied, as in
+	// ServerWrite; nil otherwise.
+	Points []DecodedPoint
+}
+
+// access describes the request being served, for decisions and events.
+type access struct {
+	clientAddr, clientRole string
+	unitID                 uint8
+	fc                     modbus.FunctionCode
+	addr, quantity         uint16
+	write                  bool
+	// lo and hi are the image indexes of the range, valid when inMap.
+	lo, hi int
+	inMap  bool
+}
+
+// modelsIn returns the models whose registers, header or data, lie in the
+// image indexes [lo, hi).
+func (s *Server) modelsIn(lo, hi int) []ServerModelRef {
+	var out []ServerModelRef
+	for i, m := range s.models {
+		if m.start < hi && m.start+m.length > lo {
+			out = append(out, ServerModelRef{Index: i, ID: m.id})
+		}
+	}
+	return out
+}
+
+// refuse reports a refusal of a when OnEvent is set and returns err, the
+// error the request is answered with.
+func (s *Server) refuse(a *access, why ServerRefusal, err error, points []DecodedPoint) error {
+	if s.onEvent != nil {
+		kind := ServerReadRefused
+		if a.write {
+			kind = ServerWriteRefused
+		}
+		reportErr := err
+		if why == RefusedDecisionFailed {
+			reportErr = nil
+		}
+		s.emit(a, kind, why, reportErr, points)
+	}
+	return err
+}
+
+// emit calls OnEvent. A panic in it is recovered and ignored: an observation
+// cannot change what the Server does.
+func (s *Server) emit(a *access, kind ServerEventKind, why ServerRefusal, err error, points []DecodedPoint) {
+	ev := ServerEvent{
+		Kind: kind, Refusal: why, Err: err,
+		ClientAddr: a.clientAddr, ClientRole: a.clientRole,
+		UnitID: a.unitID, FunctionCode: a.fc, Address: a.addr, Quantity: a.quantity,
+		Points: points,
+	}
+	if a.inMap {
+		ev.Models = s.modelsIn(a.lo, a.hi)
+	}
+	defer func() { _ = recover() }()
+	s.onEvent(ev)
+}
+
+// decide asks a decision point, fn, and returns nil when it allowed in time.
+// Otherwise it reports the refusal and returns the error the request is
+// answered with: the decision's error; modbus.ErrServerDeviceFailure for a
+// decision that allowed after the request's context was cancelled while it
+// ran. A decision that panics or calls runtime.Goexit is reported as failed
+// and not recovered: go-modbus answers the panic with exception 4 and closes
+// the connection after the Goexit, and nothing of the request takes effect.
+func (s *Server) decide(ctx context.Context, a *access, points []DecodedPoint, fn func() error) error {
+	// A request whose context was already done when it was dispatched (the
+	// client left after sending it) is decided as go-modbus serves it; one
+	// whose context ends while the decision runs is not granted.
+	endedBefore := ctx.Err() != nil
+	returned := false
+	defer func() {
+		if !returned {
+			_ = s.refuse(a, RefusedDecisionFailed, nil, points)
+		}
+	}()
+	err := fn()
+	returned = true
+	if err != nil {
+		return s.refuse(a, RefusedByDecision, err, points)
+	}
+	if !endedBefore && ctx.Err() != nil {
+		return s.refuse(a, RefusedDecisionEnded, modbus.ErrServerDeviceFailure, points)
+	}
+	return nil
+}
+
+// decideRead asks OnRead about a read inside the device map.
+func (s *Server) decideRead(ctx context.Context, a *access) error {
+	r := &ServerRead{
+		ClientAddr: a.clientAddr, ClientRole: a.clientRole,
+		UnitID: a.unitID, FunctionCode: a.fc, Address: a.addr, Quantity: a.quantity,
+		Models: s.modelsIn(a.lo, a.hi),
+	}
+	return s.decide(ctx, a, nil, func() error { return s.onRead(ctx, r) })
+}
+
+// writtenPoints decodes regs, a candidate of m with the write to the image
+// indexes [lo, hi) applied, and returns the points the write covers, in
+// register order. The result shares nothing with regs.
+func (s *Server) writtenPoints(m *servedModel, regs []uint16, lo, hi int) []DecodedPoint {
+	dm, _ := DecodeModel(slices.Clone(regs), m.schema, mustUint16(int(s.base)+m.start))
+	var out []DecodedPoint
+	dm.Group.Walk(func(g *DecodedGroup) {
+		for i := range g.Points {
+			if off := m.start + g.Points[i].RegisterOffset; off >= lo && off < hi {
+				out = append(out, g.Points[i])
+			}
+		}
+	})
+	return out
+}

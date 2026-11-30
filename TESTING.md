@@ -49,6 +49,23 @@ The rows L1 to L16 of the organisation's lifecycle standard, for the long-lived 
 
 Also part of the callback contract ([API.md](API.md#the-onwrite-contract)): `TestOnWriteThatDoesNotReturnNormally` (behind a go-modbus server: exception 4, nothing changes, the `Server` keeps serving), `TestOnWriteOwnsServerWrite` (what `OnWrite` changes in its `ServerWrite` is not stored) and `TestUpdateValuesKeptAsDocumented`. These tests wait on channels; their one timeout only bounds a wait that would otherwise hang.
 
+## Decision points and facts
+
+The decision points (`ServerOptions.OnWrite`, `OnRead`, `Device.WriteOptions.Authorize`) and the facts (`ServerOptions.OnEvent`, `Device.WriteOptions.OnEvent`, `DiscoveryResult.Anomalies`), as SEC-R02 and OBS-R02 of the engineering policy ask:
+
+| What | Test |
+|---|---|
+| Refuse-all sweep, device side: every writable point of every registry model as served, with FC 16 and FC 06, and every model read, over loopback; each decision asked once per request, every refusal reported, the device map unchanged | `TestE2EServerRefuseAllSweep` |
+| Every function code 0 to 255, raw frames over loopback: only FC 03 reaches `OnRead`, only FC 06 and 16 `OnWrite`; no normal answer, nothing changes | `TestE2EServerFunctionCodeSweep` |
+| Refuse-all sweep, client side: every `WritePoint` of every top-level `RW` point of every registry model; nothing reaches the device, `WriteOptions.Authorize` sees each write as encoded | `TestE2EWritePointRefuseAllSweep` |
+| A decision that panics or calls `runtime.Goexit` refuses; the connection's slot is freed (`MaxClients: 1`) and the next client is served | `TestServerDecisionDoesNotReturn`, `TestWritePointAuthorizeDoesNotReturn` |
+| A decision that allows after its context was cancelled while it ran (client leaves, server stops, the decision stops the server itself) refuses; one asked with a context already done stands | `TestServerDecisionEndsWithItsContext`, `TestWritePointAuthorizeLate` |
+| A decision's input is a copy; changing it changes nothing | `TestServerDecisionInputs`, `TestWritePointAuthorizeInput`, `TestOnWriteOwnsServerWrite` |
+| Each fact from a real exchange, with its kind, refusal, client, models and points | `TestServerEvents`, `TestServerEventsOfTheServerAlone`, `TestWritePointEvents`, `TestDiscoveryAnomalies` |
+| A panicking or exiting observation changes no outcome | `TestServerEventCannotChangeTheOutcome`, `TestWritePointEvents` |
+| Nothing set: a read allocates its answer only (1), a refused read nothing, a write 31, as v0.12.3 (go1.27.4) | `TestServerHotPathAllocationBudget` |
+| No callback of `ServerOptions` is dropped by `devicefile` | `TestServerOptionsCallbacks`, `TestServerOptions` (package `devicefile`) |
+
 ## Budgets and boundaries
 
 | What | Test |

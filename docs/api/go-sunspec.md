@@ -101,6 +101,12 @@ var (
 	// from the base address than DiscoverOptions.MaxAddressSpan allows. It is
 	// the same value as modbus.ErrSunSpecModelChainLimitExceeded.
 	ErrModelChainLimitExceeded = modbus.ErrSunSpecModelChainLimitExceeded
+
+	// ErrWriteRefused indicates a write Device.WritePoint did not send
+	// because WriteOptions.Authorize refused it: it returned an error (which
+	// is wrapped), panicked, or allowed after the call's context ended.
+	// Since v0.13.0.
+	ErrWriteRefused = errors.New("sunspec: write refused by WriteOptions.Authorize")
 )
 ```
 
@@ -440,6 +446,10 @@ type Device struct {
 	// Discovery is the model chain the Device reads from. A nil Discovery
 	// behaves like a device without models.
 	Discovery *DiscoveryResult
+	// WriteOptions, when not nil, holds the decision point and the
+	// observation of WritePoint; see WriteOptions. Set it before the Device
+	// is used. Since v0.13.0.
+	WriteOptions *WriteOptions
 }
 ```
 
@@ -567,7 +577,7 @@ A point that is not "RW" in the schema, a count point (of a group at any depth o
 
 A point whose schema names a scale factor point is written only when the device reports that scale factor, in the read before the write, as a usable value: implemented and within -10..10. Otherwise the engineering value cannot be converted to the device's registers, and WritePoint fails with ErrPointNotWritable, saying why, before anything is sent. A \[]uint16 value is not scaled and is written as the point's registers whatever the scale factor, and so is a nil value, which sets the point to its not-implemented value; before v0.11.0 every value was then written unscaled. An enum symbol name and a list of bitfield symbol names are raw values, never scaled, and are written whatever the scale factor as well.
 
-A client built with AllowedFunctionCodes: ReadFunctionCodes() cannot write: WritePoint then fails with modbus.ErrFunctionCodeNotAllowed.
+When Device.WriteOptions has an Authorize function, it is asked right before the write is sent, and a refusal fails WritePoint with ErrWriteRefused, nothing sent. A client built with AllowedFunctionCodes: ReadFunctionCodes() cannot write: WritePoint then fails with modbus.ErrFunctionCodeNotAllowed. An OnEvent function of Device.WriteOptions receives what happened to the write.
 
 ### type DiscoverOptions
 
@@ -594,6 +604,52 @@ type DiscoverOptions struct {
 
 DiscoverOptions configures detection and discovery. A nil \*DiscoverOptions selects the defaults described on each field.
 
+### type DiscoveryAnomaly
+
+```go
+type DiscoveryAnomaly struct {
+	Kind DiscoveryAnomalyKind
+	// ModelIndex is the index in DiscoveryResult.Models of the model
+	// concerned, or -1 for the chain as a whole.
+	ModelIndex int
+	// ModelID is the model's ID; zero for the chain as a whole.
+	ModelID uint16
+	// Address is the address of the model's ID register, or, for
+	// AnomalyChainNotTerminated, the address after the last header read.
+	Address uint16
+}
+```
+
+DiscoveryAnomaly is a typed note about a discovered model chain, in DiscoveryResult.Anomalies. Since v0.13.0.
+
+### type DiscoveryAnomalyKind
+
+```go
+type DiscoveryAnomalyKind uint8
+```
+
+DiscoveryAnomalyKind says what a DiscoveryAnomaly reports. Since v0.13.0.
+
+```go
+const (
+	// AnomalyNoSchema: a model whose ID the registry has no schema for, a
+	// vendor model among them. It is kept, readable as raw registers.
+	AnomalyNoSchema DiscoveryAnomalyKind = iota + 1
+	// AnomalyChainNotTerminated: the walk read MaxModels headers without
+	// reaching the end marker. The chain is cut there; it may be incomplete,
+	// or not a model chain at all.
+	AnomalyChainNotTerminated
+)
+```
+
+#### func (DiscoveryAnomalyKind) String
+
+```go
+func (k DiscoveryAnomalyKind) String() string
+```
+
+String returns the name of the kind.
+
 ### type DiscoveryResult
 
 ```go
@@ -610,6 +666,10 @@ type DiscoveryResult struct {
 	// Warnings holds human-readable notes, for example one entry per model
 	// without a local schema.
 	Warnings []string
+	// Anomalies lists, as typed values, what Warnings says about the chain
+	// in words: the models without a local schema and a chain cut off at
+	// MaxModels. Since v0.13.0.
+	Anomalies []DiscoveryAnomaly
 	// Raw is the low-level discovery result, including the detection
 	// attempts and the end-of-chain header. It is kept for debugging and may
 	// be nil for a DiscoveryResult that was not produced by Discover.
@@ -741,6 +801,33 @@ type ModelResult struct {
 
 ModelResult is the outcome of reading one model instance with ReadModels.
 
+### type PointWrite
+
+```go
+type PointWrite struct {
+	// UnitID is the unit ID the write is addressed to.
+	UnitID uint8
+	// ModelID and ModelAddress are the model's SunSpec ID and the address of
+	// its ID register, as discovered.
+	ModelID      uint16
+	ModelAddress uint16
+	// Point is the name of the top-level point written.
+	Point string
+	// Value is the value WritePoint was given, before encoding.
+	Value any
+	// Address and Registers are what the Write Multiple Registers request
+	// (FC 16) carries: the point's first register and its registers, encoded
+	// with the device's current scale factor.
+	Address   uint16
+	Registers []uint16
+	// Current is the point as the device reported it in WritePoint's read
+	// before the write.
+	Current *DecodedPoint
+}
+```
+
+PointWrite describes a write Device.WritePoint is about to send, as passed to WriteOptions.Authorize. It is a description that belongs to Authorize: changing it changes nothing that is sent. Since v0.13.0.
+
 ### type ProbeAttempt
 
 ```go
@@ -789,7 +876,11 @@ Reads of the configured register type are answered for any range inside the devi
 
 #### Writes {#hdr-Writes}
 
-A client may write (function codes 6 and 16) the points whose schema access is "RW", in a model served from values. A write must cover whole points and nothing else. Writing anything else is refused with exception 2 and changes nothing: read-only points, the marker, the ID and length registers, the count point of a group, part of a multi-register point, a model served from raw registers, an address outside the map. The Server stores the registers of an accepted write as they are; it does not judge values. Give an OnWrite function to validate, refuse or observe writes. Function codes 22 (mask write) and 23 (read/write) are not supported.
+A client may write (function codes 6 and 16) the points whose schema access is "RW", in a model served from values. A write must cover whole points and nothing else. Writing anything else is refused with exception 2 and changes nothing: read-only points, the marker, the ID and length registers, the count point of a group, part of a multi-register point, a model served from raw registers, an address outside the map. The Server stores the registers of an accepted write as they are; it does not judge values. Give an OnWrite function to validate or refuse writes, and an OnEvent function to observe them. Function codes 22 (mask write) and 23 (read/write) are not supported.
+
+#### Decision points {#hdr-Decision_points}
+
+Two layers decide a request. go-modbus decides the Modbus request by what it knows: the connection (ServerConfig.AllowClient, ConnectionAuthorizer) and the function code, unit ID and register range of each request (ServerConfig.Authorizer), before the Server is called. The Server decides what only it knows, the SunSpec meaning of those registers: which model and which points a request reads or writes. Its own checks come first (the unit ID, the register type, the range, a write of whole writable points); then ServerOptions.OnRead and ServerOptions.OnWrite are asked. Both are supplemental: they can only refuse what the checks before them let through. Each grants one request; the next one is asked again. No request of holding or input registers reaches the device map without passing them, and nothing else does: coils, discrete inputs and every other function code are refused (exception 1) by the Server or by go-modbus. What a decision gets is a description: changing it changes nothing.
 
 #### Updates and concurrency {#hdr-Updates_and_concurrency}
 
@@ -844,7 +935,7 @@ HandleHoldingRegisters serves reads and writes of holding registers as described
 #### func (Server) HandleInputRegisters
 
 ```go
-func (s *Server) HandleInputRegisters(_ context.Context, req *modbus.InputRegistersRequest) ([]uint16, error)
+func (s *Server) HandleInputRegisters(ctx context.Context, req *modbus.InputRegistersRequest) ([]uint16, error)
 ```
 
 HandleInputRegisters serves reads of input registers when the Server was created with RegType modbus.InputRegister; otherwise every address is answered with modbus.ErrIllegalDataAddress. A nil request is answered with modbus.ErrServerDeviceFailure.
@@ -940,6 +1031,73 @@ fn runs on the goroutine that called Update, without the Server's lock held: req
 
 Before v0.11.0 fn ran with the Server locked, once, and must not call the Server's methods.
 
+### type ServerEvent
+
+```go
+type ServerEvent struct {
+	Kind ServerEventKind
+	// Refusal says why a request was refused; zero for ServerWriteApplied.
+	Refusal ServerRefusal
+	// Err is the error the request was refused with, which go-modbus turns
+	// into the exception it answers: the Modbus exception error of the
+	// Server's own checks, the error a decision returned, or
+	// modbus.ErrServerDeviceFailure. It is nil for ServerWriteApplied and
+	// RefusedDecisionFailed.
+	Err error
+	// ClientAddr and ClientRole identify the client as in ServerRead.
+	ClientAddr string
+	ClientRole string
+	// UnitID, FunctionCode, Address and Quantity are those of the request.
+	UnitID       uint8
+	FunctionCode modbus.FunctionCode
+	Address      uint16
+	Quantity     uint16
+	// Models lists the models the request's registers cover, as in
+	// ServerRead; nil when the range is outside the device map and for
+	// RefusedUnit.
+	Models []ServerModelRef
+	// Points holds, for a write the Server's checks let through, the points
+	// it covers, decoded as they are once the write is applied, as in
+	// ServerWrite; nil otherwise.
+	Points []DecodedPoint
+}
+```
+
+ServerEvent is a fact a Server reports to ServerOptions.OnEvent: a client write it stored, or a client read or write it refused. Since v0.13.0.
+
+It is the model-level counterpart of what go-modbus reports for the same request (ServerConfig.Metrics, Authorizer decisions, PDUTap). go-modbus does not give a request handler its ConnectionID or RequestSeq, so a ServerEvent carries the client's address and role instead, and is joined to the go-modbus facts by those and by order on the connection.
+
+### type ServerEventKind
+
+```go
+type ServerEventKind uint8
+```
+
+ServerEventKind says what a ServerEvent reports. Since v0.13.0.
+
+```go
+const (
+	// ServerWriteApplied: a client write was stored in the served registers.
+	// The answer to the client is go-modbus's to write; this is not a report
+	// that the client received it.
+	ServerWriteApplied ServerEventKind = iota + 1
+	// ServerWriteRefused: a client write was refused; nothing of it was
+	// stored. Refusal says by what.
+	ServerWriteRefused
+	// ServerReadRefused: a client read was refused; no register was
+	// returned. Refusal says by what.
+	ServerReadRefused
+)
+```
+
+#### func (ServerEventKind) String
+
+```go
+func (k ServerEventKind) String() string
+```
+
+String returns the name of the kind.
+
 ### type ServerModel
 
 ```go
@@ -964,6 +1122,20 @@ ServerModel defines one model of a served device.
 
 A model is given either by values, which are encoded with a schema, or by its data registers. The first form supports updates by point name and client writes; the second serves any model, including vendor models the registry does not know, as an opaque read-only block.
 
+### type ServerModelRef
+
+```go
+type ServerModelRef struct {
+	// Index is the model's position in the chain, starting at 0: the index
+	// the Server's methods take.
+	Index int
+	// ID is the model's SunSpec ID.
+	ID uint16
+}
+```
+
+ServerModelRef names one model of a served device's chain. Since v0.13.0.
+
 ### type ServerOptions
 
 ```go
@@ -987,21 +1159,26 @@ type ServerOptions struct {
 	// devices use. With modbus.InputRegister the map is read-only: Modbus
 	// has no function to write input registers.
 	RegType modbus.RegType
-	// OnWrite, when not nil, is called for every client write that passed
-	// the Server's own checks, before it takes effect. Returning nil accepts
-	// the write. Returning an error rejects it: nothing changes and the
-	// client receives that error as a Modbus exception (return
-	// modbus.ErrIllegalDataValue to refuse a value; an error that is not a
-	// Modbus exception is reported as a server device failure).
+	// OnWrite, when not nil, is called for every client write that passed the
+	// Server's own checks, before it takes effect: the model-level decision
+	// point for writes (see "Decision points" on Server). Returning nil
+	// accepts the write. Returning an error rejects it: nothing changes and
+	// the client receives that error as a Modbus exception (return
+	// modbus.ErrIllegalDataValue to refuse a value, the answer SunSpec
+	// devices give for a value out of range; an error that is not a Modbus
+	// exception is reported as a server device failure).
 	//
 	// OnWrite runs on the go-modbus goroutine that serves the client's
 	// connection, and without the Server's lock held: the requests of other
 	// connections, reads and writes, are served while it runs; the next
-	// request of the same connection waits for it. Writes on different
-	// connections call OnWrite at the same time, so an OnWrite that keeps
-	// state of its own protects it. ctx is the connection's context, which
-	// go-modbus cancels when the connection ends or the server shuts down.
-	// OnWrite may block and may call every method of the Server.
+	// request of the same connection waits for it, and the connection keeps
+	// its go-modbus MaxClients slot. Writes on different connections call
+	// OnWrite at the same time, so an OnWrite that keeps state of its own
+	// protects it. ctx is the connection's context, which go-modbus cancels
+	// when the client disconnects, when the server stops and when the
+	// application closes the connection (modbus.Server.CloseConnection); it
+	// has no deadline, and nothing stops an OnWrite that ignores it. OnWrite
+	// may block and may call every method of the Server.
 	//
 	// The write takes effect when OnWrite returns nil and the model has not
 	// changed since the write was checked. When another client write, an
@@ -1010,29 +1187,148 @@ type ServerOptions struct {
 	// modbus.ErrServerDeviceFailure (exception 4) and nothing changes:
 	// OnWrite may have seen a write that never took effect.
 	//
+	// A decision ends with the request's context: an OnWrite that returns nil
+	// after ctx was cancelled while it ran has refused, and the write is
+	// refused with modbus.ErrServerDeviceFailure (since v0.13.0; before, it
+	// took effect). A write whose context was already cancelled when OnWrite
+	// was called, one the client sent before it left, is decided as go-modbus
+	// serves it: OnWrite's answer stands.
+	//
 	// The ServerWrite belongs to OnWrite: changing it, its Points or its
 	// Model changes nothing that is stored.
 	//
 	// When the Server runs behind a go-modbus server (Serve, modbus.NewServer),
-	// a panic in OnWrite is recovered by go-modbus (since v1.15.3), which logs it
-	// with its stack and answers the client with exception 4; the write does
-	// not take effect and the Server stays usable. A caller of
+	// a panic in OnWrite is recovered by go-modbus, which logs it with its
+	// stack and answers the client with exception 4; an OnWrite that calls
+	// runtime.Goexit ends the connection's goroutine, and go-modbus (since
+	// v1.24.0) closes the connection and frees its slot. In both cases the
+	// write does not take effect and the Server stays usable. A caller of
 	// HandleHoldingRegisters gets the panic.
 	//
 	// Before v0.11.0 OnWrite ran with the Server locked, one call at a time,
 	// and must not call its methods.
 	OnWrite func(ctx context.Context, w *ServerWrite) error
+	// OnRead, when not nil, is called for every client read that passed the
+	// Server's own checks (the unit ID, the register type, a range inside
+	// the device map), before any register is returned: the model-level
+	// decision point for reads, for an application that serves the common
+	// model 1 or another model only to some clients. Returning nil allows
+	// the read. Returning an error refuses it: the client receives that error
+	// as a Modbus exception (return modbus.ErrIllegalDataAddress, the answer
+	// the Server gives for an address it does not serve; an error that is
+	// not a Modbus exception is reported as a server device failure), and no
+	// register is returned. It runs where OnWrite runs, with the same
+	// context, and a decision that allows after its context was cancelled
+	// while it ran, panics or calls runtime.Goexit refuses as for OnWrite.
+	// Nil, the default, serves every read. Since v0.13.0.
+	OnRead func(ctx context.Context, r *ServerRead) error
+	// OnEvent, when not nil, receives a ServerEvent for every client write
+	// the Server stored and every client read or write of holding or input
+	// registers it refused, its own refusals and those of OnWrite and OnRead
+	// included. It is called on the goroutine that serves the request, after
+	// the outcome is decided and before go-modbus writes the answer, without
+	// the Server's lock held: the next request of the connection waits for
+	// it, so it must return at once (an application that forwards events
+	// elsewhere owns the queue). A panic in it is recovered and ignored, and
+	// nothing it does changes the outcome. Reads that are served are not
+	// reported: go-modbus reports every request (ServerConfig.Metrics,
+	// PDUTap). Since v0.13.0.
+	OnEvent func(ServerEvent)
 }
 ```
 
 ServerOptions configures a Server. A nil \*ServerOptions selects unit ID 1, base address 0 and holding registers.
 
+### type ServerRead
+
+```go
+type ServerRead struct {
+	// ClientAddr is the client's remote host:port as go-modbus reports it: a
+	// network address, not an authenticated identity.
+	ClientAddr string
+	// ClientRole is the role of the client's certificate on a tcp+tls
+	// connection, which go-modbus verified during the handshake; empty on
+	// tcp and for a certificate without a usable role.
+	ClientRole string
+	// UnitID is the unit ID the request is addressed to: the Server's.
+	UnitID uint8
+	// FunctionCode is modbus.FCReadHoldingRegisters or
+	// modbus.FCReadInputRegisters.
+	FunctionCode modbus.FunctionCode
+	// Address and Quantity are the registers read. The range lies inside the
+	// device map.
+	Address  uint16
+	Quantity uint16
+	// Models lists the models whose registers the read covers, header or
+	// data, in chain order. It is empty for a read of the "SunS" marker or
+	// the end marker alone.
+	Models []ServerModelRef
+}
+```
+
+ServerRead describes a client read of a served device, as passed to ServerOptions.OnRead. It is a description that belongs to OnRead: changing it changes nothing the Server does. Since v0.13.0.
+
+### type ServerRefusal
+
+```go
+type ServerRefusal uint8
+```
+
+ServerRefusal says why the Server refused a request. Since v0.13.0.
+
+```go
+const (
+	// RefusedUnit: the request is for another unit ID, or is a broadcast
+	// (unit ID 0). It is answered with exception 0x0B, or not at all
+	// (ServerOptions.SilentToOtherUnits, broadcasts).
+	RefusedUnit ServerRefusal = iota + 1
+	// RefusedAddress: the Server's own checks refused the range: it is not
+	// wholly inside the device map, it is for the register type the map is
+	// not served in, or, for a write, it does not cover whole writable
+	// points of one model served from values and nothing else (a read-only
+	// point, a count point, a header, the marker, a model served from raw
+	// registers). Exception 2.
+	RefusedAddress
+	// RefusedByDecision: ServerOptions.OnWrite or OnRead returned an error.
+	// Err is that error.
+	RefusedByDecision
+	// RefusedDecisionFailed: OnWrite or OnRead did not return: it panicked
+	// or called runtime.Goexit. go-modbus answers a panic with exception 4
+	// and closes the connection after a Goexit. Err is nil.
+	RefusedDecisionFailed
+	// RefusedDecisionEnded: OnWrite or OnRead allowed, but the request's
+	// context was cancelled while it ran (the client left, the server
+	// stopped, the application closed the connection). Exception 4, which
+	// go-modbus does not send after a stop or a close.
+	RefusedDecisionEnded
+	// RefusedModelChanged: the model changed while OnWrite ran (another
+	// write, an update), so the write OnWrite allowed is not the one that
+	// would be stored. Exception 4.
+	RefusedModelChanged
+)
+```
+
+#### func (ServerRefusal) String
+
+```go
+func (r ServerRefusal) String() string
+```
+
+String returns the name of the refusal.
+
 ### type ServerWrite
 
 ```go
 type ServerWrite struct {
-	// ClientAddr is the address of the client, as reported by go-modbus.
+	// ClientAddr is the address of the client, as reported by go-modbus: a
+	// network address, not an authenticated identity.
 	ClientAddr string
+	// ClientRole is the role of the client's certificate on a tcp+tls
+	// connection, which go-modbus verified during the handshake (its
+	// ServerConfig.ConnectionAuthorizer decides whether the connection is
+	// served at all); empty on tcp and for a certificate without a usable
+	// role. Since v0.13.0.
+	ClientRole string
 	// ModelIndex is the position of the written model in the device's chain,
 	// starting at 0.
 	ModelIndex int
@@ -1113,3 +1409,93 @@ func (v *Values) Set(name string, value any) *Values
 ```
 
 Set stores value for the named point and returns v, so that calls can be chained. It allocates Points when needed.
+
+### type WriteEvent
+
+```go
+type WriteEvent struct {
+	Kind WriteEventKind
+	// Err is why the write was not sent or failed; nil for
+	// WriteAcknowledged. The error of WritePoint's read after an
+	// acknowledged write is WritePoint's, not the event's.
+	Err error
+	// UnitID, ModelID, ModelAddress and Point are as in PointWrite.
+	UnitID       uint8
+	ModelID      uint16
+	ModelAddress uint16
+	Point        string
+	// Address and Registers are the write as encoded, or zero and nil when
+	// WritePoint stopped before encoding it.
+	Address   uint16
+	Registers []uint16
+}
+```
+
+WriteEvent is a fact Device.WritePoint reports to WriteOptions.OnEvent, once per call. Since v0.13.0.
+
+### type WriteEventKind
+
+```go
+type WriteEventKind uint8
+```
+
+WriteEventKind says what a WriteEvent reports. Since v0.13.0.
+
+```go
+const (
+	// WriteNotSent: WritePoint sent no write. Err says why: its own checks
+	// (ErrPointNotWritable, ErrPointNotFound, an *EncodeError), its read of
+	// the model, WriteOptions.Authorize (ErrWriteRefused), or the go-modbus client,
+	// which refused the function code before sending
+	// (modbus.ErrFunctionCodeNotAllowed).
+	WriteNotSent WriteEventKind = iota + 1
+	// WriteAcknowledged: the device answered the write with a normal
+	// response. That is what the device reported, not what it did; the point
+	// as it reads afterwards is what WritePoint returns.
+	WriteAcknowledged
+	// WriteFailed: the write was handed to the go-modbus client and failed:
+	// an exception from the device, which refused it, or a transport error
+	// or timeout, after which it is not known whether the device applied it.
+	WriteFailed
+)
+```
+
+#### func (WriteEventKind) String
+
+```go
+func (k WriteEventKind) String() string
+```
+
+String returns the name of the kind.
+
+### type WriteOptions
+
+```go
+type WriteOptions struct {
+	// Authorize, when not nil, is asked by WritePoint about every write it
+	// is about to send, after its own checks, its read of the model and the
+	// encoding of the value, immediately before the Write Multiple Registers
+	// request: the decision point for what this client writes, by model and
+	// point, for a deployment that lets a component write only some
+	// controls (WMaxLimPct of model 123, say) or none. Returning nil sends
+	// the write. Returning an error refuses it: nothing is sent, and
+	// WritePoint returns an error matching ErrWriteRefused that wraps it. A
+	// panic in it is recovered and refuses the same way, as does a nil
+	// returned after ctx ended. It runs on the goroutine that called
+	// WritePoint, which it may block; ctx is WritePoint's. The PointWrite is
+	// a description: changing it changes nothing that is sent. Nil sends
+	// every write WritePoint's own checks allow. It is a supplemental
+	// decision: it can only refuse, and the go-modbus client's
+	// AllowedFunctionCodes applies after it.
+	Authorize func(ctx context.Context, w *PointWrite) error
+	// OnEvent, when not nil, receives one WriteEvent for every WritePoint
+	// call on a Device with a client: whether the write was not sent and
+	// why, acknowledged by the device, or failed after it may have been
+	// sent. It is called on the goroutine that called WritePoint, just
+	// before WritePoint returns; a panic in it is recovered and ignored,
+	// and nothing it does changes WritePoint's result.
+	OnEvent func(WriteEvent)
+}
+```
+
+WriteOptions configures Device.WritePoint, the one method that writes: who decides what it sends, and who is told what happened. Since v0.13.0.

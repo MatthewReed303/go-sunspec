@@ -30,6 +30,7 @@ or re-exports the ones that matter at the SunSpec layer.
 | `WritePoint` of a point that is not writable | `ErrPointNotWritable`; nothing is sent |
 | `WritePoint` of an engineering value while the device reports the point's scale factor as not implemented or outside -10..10 | `ErrPointNotWritable`, with the reason; nothing is sent (since v0.11.0). A `[]uint16` value is written as the point's registers, and a nil value as the not-implemented value |
 | `WritePoint` the device refuses | The Modbus exception (go-modbus error), wrapped |
+| `WritePoint` refused by `Device.WriteOptions.Authorize`: it returned an error, panicked, or allowed after the call's context ended | Error matching `ErrWriteRefused` and wrapping the cause; nothing is sent (since v0.13.0) |
 | Function code a read-only client does not allow | Error wrapping `modbus.ErrFunctionCodeNotAllowed` (go-modbus); nothing is sent. The reads of this package are never refused by `ReadFunctionCodes()` |
 | Device file is not valid JSON, has an unknown member, a wrong type, a member, point or nested group twice, a member name in another case, a point-value list or object of more than 65535 entries | `*devicefile.SyntaxError` matching `devicefile.ErrSyntax` |
 | Device file model without ID, with registers and points, without schema; unsupported kind of value; unit ID 0 | `*devicefile.ModelError` (or a plain error for the unit ID) matching `devicefile.ErrInvalid` |
@@ -72,6 +73,7 @@ if errors.As(err, &dec) {
 | `ErrModelLayout` | `NewServer`: a model without data registers, model ID 65535, or a chain past address 65535. `Update`, `SetValues`, `SetPoint`, `SetRegisters`: the change would alter the length or group structure of a served model |
 | `ErrModelChainInvalid` | Re-export of `modbus.ErrSunSpecModelChainInvalid`: a zero-length model that is not the end marker, or a model that does not fit in the address space (it runs beyond address 65535, or leaves no room for the header after it) |
 | `ErrModelChainLimitExceeded` | Re-export of `modbus.ErrSunSpecModelChainLimitExceeded` |
+| `ErrWriteRefused` | `WritePoint`: `Device.WriteOptions.Authorize` refused the write (its error is wrapped), panicked, or allowed after the call's context ended (the context's error is wrapped); nothing is sent. Since v0.13.0 |
 
 `ErrUnknownModel` does **not** mean “no local schema”. Models without a compiled
 schema still appear in discovery with `SchemaKnown == false` and can be read as
@@ -138,7 +140,12 @@ A `Server` reports problems to Modbus clients as exceptions, not as Go errors:
 | Coils, discrete inputs, FC 22, FC 23 | 1, illegal function |
 | Write refused by `ServerOptions.OnWrite` | The error it returned; server device failure (4) when that is not a Modbus exception |
 | Write whose model changed while `ServerOptions.OnWrite` ran (another client write, an update) | 4, server device failure; nothing changes (since v0.11.0). The client may send the write again |
-| `ServerOptions.OnWrite` does not return normally, behind a go-modbus server | 4, server device failure (go-modbus v1.23.0 recovers it and logs it); nothing changes |
+| Read refused by `ServerOptions.OnRead` | The error it returned; server device failure (4) when that is not a Modbus exception; no register is returned (since v0.13.0) |
+| `ServerOptions.OnWrite` or `OnRead` allows after the request's context was cancelled while it ran (the client left, the server stopped, the connection was closed) | 4, server device failure, which go-modbus does not send after a stop or a close; nothing changes (since v0.13.0; before, a late `OnWrite` allow took effect) |
+| `ServerOptions.OnWrite` or `OnRead` panics, behind a go-modbus server | 4, server device failure (go-modbus recovers it and logs it); nothing changes |
+| `ServerOptions.OnWrite` or `OnRead` calls `runtime.Goexit`, behind a go-modbus server | No answer: go-modbus v1.24.0 closes the connection and frees its slot; nothing changes |
+
+Each of these refusals, and each write stored, is reported to `ServerOptions.OnEvent` with a `ServerRefusal` that says which row it is (since v0.13.0).
 
 ## Device files
 

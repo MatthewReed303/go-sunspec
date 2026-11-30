@@ -6,7 +6,7 @@ Pure Go library that reads SunSpec devices over Modbus (detect, discover, decode
 
 ## Organisation standards
 
-This repository follows **otfabric/engineering policy 1.6**, profile **protocol-library** (`.otfabric/policy.yaml`, mode `enforce`). Where this file and the organisation standards disagree, this file wins here — say so in your report.
+This repository follows **otfabric/engineering policy 1.7**, profile **protocol-library** (`.otfabric/policy.yaml`, mode `enforce`). Where this file and the organisation standards disagree, this file wins here — say so in your report.
 
 ## Where the truth lives
 

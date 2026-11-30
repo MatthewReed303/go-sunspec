@@ -99,6 +99,10 @@ type DiscoveryResult struct {
 	// Warnings holds human-readable notes, for example one entry per model
 	// without a local schema.
 	Warnings []string
+	// Anomalies lists, as typed values, what Warnings says about the chain
+	// in words: the models without a local schema and a chain cut off at
+	// MaxModels. Since v0.13.0.
+	Anomalies []DiscoveryAnomaly
 	// Raw is the low-level discovery result, including the detection
 	// attempts and the end-of-chain header. It is kept for debugging and may
 	// be nil for a DiscoveryResult that was not produced by Discover.
@@ -119,6 +123,10 @@ type Device struct {
 	// Discovery is the model chain the Device reads from. A nil Discovery
 	// behaves like a device without models.
 	Discovery *DiscoveryResult
+	// WriteOptions, when not nil, holds the decision point and the
+	// observation of WritePoint; see WriteOptions. Set it before the Device
+	// is used. Since v0.13.0.
+	WriteOptions *WriteOptions
 }
 
 // NewDevice creates a Device from an existing client and discovery result.

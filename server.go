@@ -58,21 +58,26 @@ type ServerOptions struct {
 	// devices use. With modbus.InputRegister the map is read-only: Modbus
 	// has no function to write input registers.
 	RegType modbus.RegType
-	// OnWrite, when not nil, is called for every client write that passed
-	// the Server's own checks, before it takes effect. Returning nil accepts
-	// the write. Returning an error rejects it: nothing changes and the
-	// client receives that error as a Modbus exception (return
-	// modbus.ErrIllegalDataValue to refuse a value; an error that is not a
-	// Modbus exception is reported as a server device failure).
+	// OnWrite, when not nil, is called for every client write that passed the
+	// Server's own checks, before it takes effect: the model-level decision
+	// point for writes (see "Decision points" on Server). Returning nil
+	// accepts the write. Returning an error rejects it: nothing changes and
+	// the client receives that error as a Modbus exception (return
+	// modbus.ErrIllegalDataValue to refuse a value, the answer SunSpec
+	// devices give for a value out of range; an error that is not a Modbus
+	// exception is reported as a server device failure).
 	//
 	// OnWrite runs on the go-modbus goroutine that serves the client's
 	// connection, and without the Server's lock held: the requests of other
 	// connections, reads and writes, are served while it runs; the next
-	// request of the same connection waits for it. Writes on different
-	// connections call OnWrite at the same time, so an OnWrite that keeps
-	// state of its own protects it. ctx is the connection's context, which
-	// go-modbus cancels when the connection ends or the server shuts down.
-	// OnWrite may block and may call every method of the Server.
+	// request of the same connection waits for it, and the connection keeps
+	// its go-modbus MaxClients slot. Writes on different connections call
+	// OnWrite at the same time, so an OnWrite that keeps state of its own
+	// protects it. ctx is the connection's context, which go-modbus cancels
+	// when the client disconnects, when the server stops and when the
+	// application closes the connection (modbus.Server.CloseConnection); it
+	// has no deadline, and nothing stops an OnWrite that ignores it. OnWrite
+	// may block and may call every method of the Server.
 	//
 	// The write takes effect when OnWrite returns nil and the model has not
 	// changed since the write was checked. When another client write, an
@@ -81,25 +86,67 @@ type ServerOptions struct {
 	// modbus.ErrServerDeviceFailure (exception 4) and nothing changes:
 	// OnWrite may have seen a write that never took effect.
 	//
+	// A decision ends with the request's context: an OnWrite that returns nil
+	// after ctx was cancelled while it ran has refused, and the write is
+	// refused with modbus.ErrServerDeviceFailure (since v0.13.0; before, it
+	// took effect). A write whose context was already cancelled when OnWrite
+	// was called, one the client sent before it left, is decided as go-modbus
+	// serves it: OnWrite's answer stands.
+	//
 	// The ServerWrite belongs to OnWrite: changing it, its Points or its
 	// Model changes nothing that is stored.
 	//
 	// When the Server runs behind a go-modbus server (Serve, modbus.NewServer),
-	// a panic in OnWrite is recovered by go-modbus (since v1.15.3), which logs it
-	// with its stack and answers the client with exception 4; the write does
-	// not take effect and the Server stays usable. A caller of
+	// a panic in OnWrite is recovered by go-modbus, which logs it with its
+	// stack and answers the client with exception 4; an OnWrite that calls
+	// runtime.Goexit ends the connection's goroutine, and go-modbus (since
+	// v1.24.0) closes the connection and frees its slot. In both cases the
+	// write does not take effect and the Server stays usable. A caller of
 	// HandleHoldingRegisters gets the panic.
 	//
 	// Before v0.11.0 OnWrite ran with the Server locked, one call at a time,
 	// and must not call its methods.
 	OnWrite func(ctx context.Context, w *ServerWrite) error
+	// OnRead, when not nil, is called for every client read that passed the
+	// Server's own checks (the unit ID, the register type, a range inside
+	// the device map), before any register is returned: the model-level
+	// decision point for reads, for an application that serves the common
+	// model 1 or another model only to some clients. Returning nil allows
+	// the read. Returning an error refuses it: the client receives that error
+	// as a Modbus exception (return modbus.ErrIllegalDataAddress, the answer
+	// the Server gives for an address it does not serve; an error that is
+	// not a Modbus exception is reported as a server device failure), and no
+	// register is returned. It runs where OnWrite runs, with the same
+	// context, and a decision that allows after its context was cancelled
+	// while it ran, panics or calls runtime.Goexit refuses as for OnWrite.
+	// Nil, the default, serves every read. Since v0.13.0.
+	OnRead func(ctx context.Context, r *ServerRead) error
+	// OnEvent, when not nil, receives a ServerEvent for every client write
+	// the Server stored and every client read or write of holding or input
+	// registers it refused, its own refusals and those of OnWrite and OnRead
+	// included. It is called on the goroutine that serves the request, after
+	// the outcome is decided and before go-modbus writes the answer, without
+	// the Server's lock held: the next request of the connection waits for
+	// it, so it must return at once (an application that forwards events
+	// elsewhere owns the queue). A panic in it is recovered and ignored, and
+	// nothing it does changes the outcome. Reads that are served are not
+	// reported: go-modbus reports every request (ServerConfig.Metrics,
+	// PDUTap). Since v0.13.0.
+	OnEvent func(ServerEvent)
 }
 
 // ServerWrite describes a client write to a served device, as passed to
 // ServerOptions.OnWrite.
 type ServerWrite struct {
-	// ClientAddr is the address of the client, as reported by go-modbus.
+	// ClientAddr is the address of the client, as reported by go-modbus: a
+	// network address, not an authenticated identity.
 	ClientAddr string
+	// ClientRole is the role of the client's certificate on a tcp+tls
+	// connection, which go-modbus verified during the handshake (its
+	// ServerConfig.ConnectionAuthorizer decides whether the connection is
+	// served at all); empty on tcp and for a certificate without a usable
+	// role. Since v0.13.0.
+	ClientRole string
 	// ModelIndex is the position of the written model in the device's chain,
 	// starting at 0.
 	ModelIndex int
@@ -150,8 +197,25 @@ type ServerWrite struct {
 // count point of a group, part of a multi-register point, a model served from
 // raw registers, an address outside the map. The Server stores the registers
 // of an accepted write as they are; it does not judge values. Give an OnWrite
-// function to validate, refuse or observe writes. Function codes 22 (mask
-// write) and 23 (read/write) are not supported.
+// function to validate or refuse writes, and an OnEvent function to observe
+// them. Function codes 22 (mask write) and 23 (read/write) are not supported.
+//
+// # Decision points
+//
+// Two layers decide a request. go-modbus decides the Modbus request by what
+// it knows: the connection (ServerConfig.AllowClient, ConnectionAuthorizer)
+// and the function code, unit ID and register range of each request
+// (ServerConfig.Authorizer), before the Server is called. The Server decides
+// what only it knows, the SunSpec meaning of those registers: which model
+// and which points a request reads or writes. Its own checks come first (the
+// unit ID, the register type, the range, a write of whole writable points);
+// then ServerOptions.OnRead and ServerOptions.OnWrite are asked. Both are
+// supplemental: they can only refuse what the checks before them let
+// through. Each grants one request; the next one is asked again. No request
+// of holding or input registers reaches the device map without passing
+// them, and nothing else does: coils, discrete inputs and every other
+// function code are refused (exception 1) by the Server or by go-modbus.
+// What a decision gets is a description: changing it changes nothing.
 //
 // # Updates and concurrency
 //
@@ -173,6 +237,8 @@ type Server struct {
 	base    uint16
 	regType modbus.RegType
 	onWrite func(ctx context.Context, w *ServerWrite) error
+	onRead  func(ctx context.Context, r *ServerRead) error
+	onEvent func(ServerEvent)
 
 	mu sync.RWMutex
 	// image holds the device map from the marker to the end marker;
@@ -221,6 +287,8 @@ func NewServer(opts *ServerOptions, models ...ServerModel) (*Server, error) {
 		s.base = opts.BaseAddress
 		s.regType = opts.RegType
 		s.onWrite = opts.OnWrite
+		s.onRead = opts.OnRead
+		s.onEvent = opts.OnEvent
 	}
 	if s.regType != modbus.HoldingRegister && s.regType != modbus.InputRegister {
 		return nil, fmt.Errorf("sunspec: server: invalid register type %d: %w", s.regType, modbus.ErrUnexpectedParameters)
@@ -546,33 +614,47 @@ func (s *Server) HandleHoldingRegisters(ctx context.Context, req *modbus.Holding
 	if req == nil {
 		return nil, modbus.ErrServerDeviceFailure
 	}
-	if err := s.unit(req.UnitID); err != nil {
-		return nil, err
-	}
-	if s.regType != modbus.HoldingRegister {
-		return nil, modbus.ErrIllegalDataAddress
+	a := access{
+		clientAddr: req.ClientAddr, clientRole: req.ClientRole,
+		unitID: req.UnitID, fc: req.FunctionCode, addr: req.Addr, quantity: req.Quantity, write: req.IsWrite,
 	}
 	if req.IsWrite {
-		return nil, s.write(ctx, req)
+		// Quantity is what the request says; Args is what is written.
+		if n, ok := toUint16(len(req.Args)); ok {
+			a.quantity = n
+		}
 	}
-	return s.read(req.Addr, req.Quantity)
+	if err := s.unit(req.UnitID); err != nil {
+		return nil, s.refuse(&a, RefusedUnit, err, nil)
+	}
+	if s.regType != modbus.HoldingRegister {
+		return nil, s.refuse(&a, RefusedAddress, modbus.ErrIllegalDataAddress, nil)
+	}
+	if req.IsWrite {
+		return nil, s.write(ctx, &a, req.Args)
+	}
+	return s.read(ctx, &a)
 }
 
 // HandleInputRegisters serves reads of input registers when the Server was
 // created with RegType modbus.InputRegister; otherwise every address is
 // answered with modbus.ErrIllegalDataAddress. A nil request is answered with
 // modbus.ErrServerDeviceFailure.
-func (s *Server) HandleInputRegisters(_ context.Context, req *modbus.InputRegistersRequest) ([]uint16, error) {
+func (s *Server) HandleInputRegisters(ctx context.Context, req *modbus.InputRegistersRequest) ([]uint16, error) {
 	if req == nil {
 		return nil, modbus.ErrServerDeviceFailure
 	}
+	a := access{
+		clientAddr: req.ClientAddr, clientRole: req.ClientRole,
+		unitID: req.UnitID, fc: req.FunctionCode, addr: req.Addr, quantity: req.Quantity,
+	}
 	if err := s.unit(req.UnitID); err != nil {
-		return nil, err
+		return nil, s.refuse(&a, RefusedUnit, err, nil)
 	}
 	if s.regType != modbus.InputRegister {
-		return nil, modbus.ErrIllegalDataAddress
+		return nil, s.refuse(&a, RefusedAddress, modbus.ErrIllegalDataAddress, nil)
 	}
-	return s.read(req.Addr, req.Quantity)
+	return s.read(ctx, &a)
 }
 
 // unit decides whether a request for unitID is this device's: nil when it
@@ -597,10 +679,16 @@ func (s *Server) span(addr, quantity uint16) (lo, hi int, ok bool) {
 	return lo, hi, quantity > 0 && lo >= 0 && hi <= len(s.image)
 }
 
-func (s *Server) read(addr, quantity uint16) ([]uint16, error) {
-	lo, hi, ok := s.span(addr, quantity)
+func (s *Server) read(ctx context.Context, a *access) ([]uint16, error) {
+	lo, hi, ok := s.span(a.addr, a.quantity)
 	if !ok {
-		return nil, modbus.ErrIllegalDataAddress
+		return nil, s.refuse(a, RefusedAddress, modbus.ErrIllegalDataAddress, nil)
+	}
+	a.lo, a.hi, a.inMap = lo, hi, true
+	if s.onRead != nil {
+		if err := s.decideRead(ctx, a); err != nil {
+			return nil, err
+		}
 	}
 	out := make([]uint16, hi-lo)
 	s.mu.RLock()
@@ -611,15 +699,16 @@ func (s *Server) read(addr, quantity uint16) ([]uint16, error) {
 
 // write applies a client write, or returns the Modbus exception that refuses
 // it.
-func (s *Server) write(ctx context.Context, req *modbus.HoldingRegistersRequest) error {
-	quantity, ok := toUint16(len(req.Args))
+func (s *Server) write(ctx context.Context, a *access, args []uint16) error {
+	quantity, ok := toUint16(len(args))
 	if !ok {
-		return modbus.ErrIllegalDataAddress
+		return s.refuse(a, RefusedAddress, modbus.ErrIllegalDataAddress, nil)
 	}
-	lo, hi, ok := s.span(req.Addr, quantity)
+	lo, hi, ok := s.span(a.addr, quantity)
 	if !ok {
-		return modbus.ErrIllegalDataAddress
+		return s.refuse(a, RefusedAddress, modbus.ErrIllegalDataAddress, nil)
 	}
+	a.lo, a.hi, a.inMap = lo, hi, true
 	// A valid write lies inside the data of one model: anything longer
 	// crosses a header.
 	index := -1
@@ -630,43 +719,48 @@ func (s *Server) write(ctx context.Context, req *modbus.HoldingRegistersRequest)
 		}
 	}
 	if index < 0 || s.models[index].schema == nil {
-		return modbus.ErrIllegalDataAddress
+		return s.refuse(a, RefusedAddress, modbus.ErrIllegalDataAddress, nil)
 	}
 	m := s.models[index]
 	addr := mustUint16(int(s.base) + m.start)
 
 	if s.onWrite == nil {
 		s.mu.Lock()
-		defer s.mu.Unlock()
-		regs, err := s.candidate(m, lo, hi, req.Args)
+		regs, err := s.candidate(m, lo, hi, args)
 		if err != nil {
-			return err
+			s.mu.Unlock()
+			return s.refuse(a, RefusedAddress, err, nil)
 		}
 		// The model keeps its length and its counts, so it decodes as before.
 		dm, _ := DecodeModel(regs, m.schema, addr)
 		s.commit(m, regs, dm.Values(), nil)
+		s.mu.Unlock()
+		if s.onEvent != nil {
+			s.emit(a, ServerWriteApplied, 0, nil, s.writtenPoints(m, regs, lo, hi))
+		}
 		return nil
 	}
 
 	// OnWrite runs without the lock, on a candidate built from a snapshot;
 	// the candidate is committed only if the model has not changed since.
 	s.mu.RLock()
-	regs, err := s.candidate(m, lo, hi, req.Args)
+	regs, err := s.candidate(m, lo, hi, args)
 	gen := m.gen
 	s.mu.RUnlock()
 	if err != nil {
-		return err
+		return s.refuse(a, RefusedAddress, err, nil)
 	}
 	// OnWrite gets a model of its own: what it does with it changes neither
 	// regs nor values.
 	dm, _ := DecodeModel(slices.Clone(regs), m.schema, addr)
 	values := dm.Values()
 	w := &ServerWrite{
-		ClientAddr: req.ClientAddr,
+		ClientAddr: a.clientAddr,
+		ClientRole: a.clientRole,
 		ModelIndex: index,
 		ModelID:    m.id,
-		Address:    req.Addr,
-		Registers:  append([]uint16(nil), req.Args...),
+		Address:    a.addr,
+		Registers:  append([]uint16(nil), args...),
 		Model:      dm,
 	}
 	dm.Group.Walk(func(g *DecodedGroup) {
@@ -676,11 +770,20 @@ func (s *Server) write(ctx context.Context, req *modbus.HoldingRegistersRequest)
 			}
 		}
 	})
-	if err := s.onWrite(ctx, w); err != nil {
+	// The event gets points of its own, decoded apart from what OnWrite is
+	// given.
+	var points []DecodedPoint
+	if s.onEvent != nil {
+		points = s.writtenPoints(m, regs, lo, hi)
+	}
+	if err := s.decide(ctx, a, points, func() error { return s.onWrite(ctx, w) }); err != nil {
 		return err
 	}
 	if !s.commitIf(m, gen, regs, values, nil) {
-		return modbus.ErrServerDeviceFailure
+		return s.refuse(a, RefusedModelChanged, modbus.ErrServerDeviceFailure, points)
+	}
+	if s.onEvent != nil {
+		s.emit(a, ServerWriteApplied, 0, nil, points)
 	}
 	return nil
 }
