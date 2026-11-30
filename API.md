@@ -90,7 +90,7 @@ client, err := modbus.New(modbus.Config{
 
 Retries, timeouts, pooling, and logging behave exactly as documented by go-modbus. What this package reports itself, at the SunSpec layer, is in
 [OBSERVABILITY.md](OBSERVABILITY.md): `DiscoveryResult.Anomalies`,
-`Device.OnWriteEvent` and `ServerOptions.OnEvent`, as typed values.
+`Device.WriteOptions.OnEvent` and `ServerOptions.OnEvent`, as typed values.
 
 ## Detection and discovery
 
@@ -201,18 +201,20 @@ returned nil. A literal scale factor of the schema is always usable. See
 
 #### Deciding what a client writes
 
-`Device.AuthorizeWrite` (since v0.13.0) is the one place where an application
+`Device.WriteOptions.Authorize` (since v0.13.0) is the one place where an application
 decides, by model and point, what this client writes: a component that may set
 `WMaxLimPct` of model 123 and nothing else, or a dry run that logs the encoded
 write and refuses it. go-modbus's `AllowedFunctionCodes` decides by function
 code only; this decides what only go-sunspec knows.
 
 ```go
-dev.AuthorizeWrite = func(ctx context.Context, w *sunspec.PointWrite) error {
-    if w.ModelID == 123 && w.Point == "WMaxLimPct" {
-        return nil
-    }
-    return fmt.Errorf("model %d point %s is not written by this component", w.ModelID, w.Point)
+dev.WriteOptions = &sunspec.WriteOptions{
+    Authorize: func(ctx context.Context, w *sunspec.PointWrite) error {
+        if w.ModelID == 123 && w.Point == "WMaxLimPct" {
+            return nil
+        }
+        return fmt.Errorf("model %d point %s is not written by this component", w.ModelID, w.Point)
+    },
 }
 ```
 
@@ -226,7 +228,7 @@ dev.AuthorizeWrite = func(ctx context.Context, w *sunspec.PointWrite) error {
 | Kind | Supplemental: it can only refuse what `WritePoint`'s checks allow, and the client's `AllowedFunctionCodes` still applies after it |
 | What it grants | One write; the next `WritePoint` asks again |
 
-`Device.OnWriteEvent` receives one `WriteEvent` per `WritePoint` call: the
+`Device.WriteOptions.OnEvent` receives one `WriteEvent` per `WritePoint` call: the
 write not sent and why (`WriteNotSent`), acknowledged by the device
 (`WriteAcknowledged`, a normal response; what the device did is what
 `WritePoint`'s read-back returns), or failed after it was handed to the client
@@ -883,7 +885,7 @@ including the ID and L registers.
 - `DecodedModel`, `DecodedGroup`, `DecodedPoint`
 - `DecodeError` — typed decode failure (see ERRORS.md)
 - `Values`, `EncodeError` — values for encoding, typed encode failure
-- `PointWrite`, `ErrWriteRefused` — what `Device.AuthorizeWrite` decides, and its refusal (since v0.13.0)
+- `WriteOptions`, `PointWrite`, `ErrWriteRefused` — what `Device.WriteOptions.Authorize` decides, and its refusal (since v0.13.0)
 - `WriteEvent`, `WriteEventKind` — what happened to a `WritePoint` (since v0.13.0)
 - `DiscoveryAnomaly`, `DiscoveryAnomalyKind` — typed discovery notes (since v0.13.0)
 - `Server`, `ServerOptions`, `ServerModel`, `ServerWrite` — a served device

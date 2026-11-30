@@ -3,8 +3,6 @@
 package sunspec
 
 import (
-	"context"
-
 	"github.com/otfabric/go-modbus"
 	gmsunspec "github.com/otfabric/go-modbus/sunspec"
 	"github.com/otfabric/go-sunspec/registry"
@@ -125,31 +123,10 @@ type Device struct {
 	// Discovery is the model chain the Device reads from. A nil Discovery
 	// behaves like a device without models.
 	Discovery *DiscoveryResult
-	// AuthorizeWrite, when not nil, is asked by WritePoint about every write
-	// it is about to send, after its own checks, its read of the model and
-	// the encoding of the value, immediately before the Write Multiple
-	// Registers request: the decision point for what this client writes, by
-	// model and point, for a deployment that lets a component write only
-	// some controls (WMaxLimPct of model 123, say) or none. Returning nil
-	// sends the write. Returning an error refuses it: nothing is sent, and
-	// WritePoint returns an error matching ErrWriteRefused that wraps it. A
-	// panic in it is recovered and refuses the same way, as does a nil
-	// returned after ctx ended. It runs on the goroutine that called
-	// WritePoint, which it may block; ctx is WritePoint's. The PointWrite is
-	// a description: changing it changes nothing that is sent. Nil, the
-	// default, sends every write WritePoint's own checks allow. It is a
-	// supplemental decision: it can only refuse, and the go-modbus client's
-	// AllowedFunctionCodes applies after it. Set it before the Device is
-	// used. Since v0.13.0.
-	AuthorizeWrite func(ctx context.Context, w *PointWrite) error
-	// OnWriteEvent, when not nil, receives one WriteEvent for every
-	// WritePoint call on a Device with a client: whether the write was not
-	// sent and why, acknowledged by the device, or failed after it may have
-	// been sent. It is called on the goroutine that called WritePoint, just
-	// before WritePoint returns; a panic in it is recovered and ignored, and
-	// nothing it does changes WritePoint's result. Set it before the Device
+	// WriteOptions, when not nil, holds the decision point and the
+	// observation of WritePoint; see WriteOptions. Set it before the Device
 	// is used. Since v0.13.0.
-	OnWriteEvent func(WriteEvent)
+	WriteOptions *WriteOptions
 }
 
 // NewDevice creates a Device from an existing client and discovery result.

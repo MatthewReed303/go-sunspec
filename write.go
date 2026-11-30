@@ -50,11 +50,13 @@ var ErrPointNotWritable = errors.New("sunspec: point not writable")
 // symbol name and a list of bitfield symbol names are raw values, never
 // scaled, and are written whatever the scale factor as well.
 //
-// When Device.AuthorizeWrite is set, it is asked right before the write is
-// sent, and a refusal fails WritePoint with ErrWriteRefused, nothing sent.
+// When Device.WriteOptions has an Authorize function, it is asked right
+// before the write is sent, and a refusal fails WritePoint with
+// ErrWriteRefused, nothing sent.
 // A client built with AllowedFunctionCodes: ReadFunctionCodes() cannot
-// write: WritePoint then fails with modbus.ErrFunctionCodeNotAllowed. When
-// Device.OnWriteEvent is set, it receives what happened to the write.
+// write: WritePoint then fails with modbus.ErrFunctionCodeNotAllowed. An
+// OnEvent function of Device.WriteOptions receives what happened to the
+// write.
 func (d *Device) WritePoint(ctx context.Context, inst ModelInstance, name string, value any) (*DecodedPoint, error) {
 	if d == nil || d.Client == nil {
 		return nil, errNilClient
@@ -62,10 +64,10 @@ func (d *Device) WritePoint(ctx context.Context, inst ModelInstance, name string
 	ev := &WriteEvent{
 		Kind: WriteNotSent, UnitID: d.UnitID, ModelID: inst.Header.ID, ModelAddress: inst.Header.StartAddress, Point: name,
 	}
-	if d.OnWriteEvent != nil {
-		// Deferred, so that it is reported when AuthorizeWrite calls
+	if o := d.WriteOptions; o != nil && o.OnEvent != nil {
+		// Deferred, so that it is reported when Authorize calls
 		// runtime.Goexit too.
-		defer d.emitWrite(ev)
+		defer o.emit(ev)
 	}
 	p, err := d.writePoint(ctx, inst, name, value, ev)
 	if err != nil && ev.Kind == WriteNotSent && ev.Err == nil {

@@ -67,10 +67,10 @@ var (
 	ErrModelChainLimitExceeded = modbus.ErrSunSpecModelChainLimitExceeded
 
 	// ErrWriteRefused indicates a write Device.WritePoint did not send
-	// because Device.AuthorizeWrite refused it: it returned an error (which
+	// because WriteOptions.Authorize refused it: it returned an error (which
 	// is wrapped), panicked, or allowed after the call's context ended.
 	// Since v0.13.0.
-	ErrWriteRefused = errors.New("sunspec: write refused by AuthorizeWrite")
+	ErrWriteRefused = errors.New("sunspec: write refused by WriteOptions.Authorize")
 )
 
 // errNilClient is returned instead of dereferencing a nil *modbus.Client.

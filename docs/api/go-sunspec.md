@@ -103,10 +103,10 @@ var (
 	ErrModelChainLimitExceeded = modbus.ErrSunSpecModelChainLimitExceeded
 
 	// ErrWriteRefused indicates a write Device.WritePoint did not send
-	// because Device.AuthorizeWrite refused it: it returned an error (which
+	// because WriteOptions.Authorize refused it: it returned an error (which
 	// is wrapped), panicked, or allowed after the call's context ended.
 	// Since v0.13.0.
-	ErrWriteRefused = errors.New("sunspec: write refused by AuthorizeWrite")
+	ErrWriteRefused = errors.New("sunspec: write refused by WriteOptions.Authorize")
 )
 ```
 
@@ -446,31 +446,10 @@ type Device struct {
 	// Discovery is the model chain the Device reads from. A nil Discovery
 	// behaves like a device without models.
 	Discovery *DiscoveryResult
-	// AuthorizeWrite, when not nil, is asked by WritePoint about every write
-	// it is about to send, after its own checks, its read of the model and
-	// the encoding of the value, immediately before the Write Multiple
-	// Registers request: the decision point for what this client writes, by
-	// model and point, for a deployment that lets a component write only
-	// some controls (WMaxLimPct of model 123, say) or none. Returning nil
-	// sends the write. Returning an error refuses it: nothing is sent, and
-	// WritePoint returns an error matching ErrWriteRefused that wraps it. A
-	// panic in it is recovered and refuses the same way, as does a nil
-	// returned after ctx ended. It runs on the goroutine that called
-	// WritePoint, which it may block; ctx is WritePoint's. The PointWrite is
-	// a description: changing it changes nothing that is sent. Nil, the
-	// default, sends every write WritePoint's own checks allow. It is a
-	// supplemental decision: it can only refuse, and the go-modbus client's
-	// AllowedFunctionCodes applies after it. Set it before the Device is
-	// used. Since v0.13.0.
-	AuthorizeWrite func(ctx context.Context, w *PointWrite) error
-	// OnWriteEvent, when not nil, receives one WriteEvent for every
-	// WritePoint call on a Device with a client: whether the write was not
-	// sent and why, acknowledged by the device, or failed after it may have
-	// been sent. It is called on the goroutine that called WritePoint, just
-	// before WritePoint returns; a panic in it is recovered and ignored, and
-	// nothing it does changes WritePoint's result. Set it before the Device
+	// WriteOptions, when not nil, holds the decision point and the
+	// observation of WritePoint; see WriteOptions. Set it before the Device
 	// is used. Since v0.13.0.
-	OnWriteEvent func(WriteEvent)
+	WriteOptions *WriteOptions
 }
 ```
 
@@ -598,7 +577,7 @@ A point that is not "RW" in the schema, a count point (of a group at any depth o
 
 A point whose schema names a scale factor point is written only when the device reports that scale factor, in the read before the write, as a usable value: implemented and within -10..10. Otherwise the engineering value cannot be converted to the device's registers, and WritePoint fails with ErrPointNotWritable, saying why, before anything is sent. A \[]uint16 value is not scaled and is written as the point's registers whatever the scale factor, and so is a nil value, which sets the point to its not-implemented value; before v0.11.0 every value was then written unscaled. An enum symbol name and a list of bitfield symbol names are raw values, never scaled, and are written whatever the scale factor as well.
 
-When Device.AuthorizeWrite is set, it is asked right before the write is sent, and a refusal fails WritePoint with ErrWriteRefused, nothing sent. A client built with AllowedFunctionCodes: ReadFunctionCodes() cannot write: WritePoint then fails with modbus.ErrFunctionCodeNotAllowed. When Device.OnWriteEvent is set, it receives what happened to the write.
+When Device.WriteOptions has an Authorize function, it is asked right before the write is sent, and a refusal fails WritePoint with ErrWriteRefused, nothing sent. A client built with AllowedFunctionCodes: ReadFunctionCodes() cannot write: WritePoint then fails with modbus.ErrFunctionCodeNotAllowed. An OnEvent function of Device.WriteOptions receives what happened to the write.
 
 ### type DiscoverOptions
 
@@ -847,7 +826,7 @@ type PointWrite struct {
 }
 ```
 
-PointWrite describes a write Device.WritePoint is about to send, as passed to Device.AuthorizeWrite. It is a description that belongs to AuthorizeWrite: changing it changes nothing that is sent. Since v0.13.0.
+PointWrite describes a write Device.WritePoint is about to send, as passed to WriteOptions.Authorize. It is a description that belongs to Authorize: changing it changes nothing that is sent. Since v0.13.0.
 
 ### type ProbeAttempt
 
@@ -1452,7 +1431,7 @@ type WriteEvent struct {
 }
 ```
 
-WriteEvent is a fact Device.WritePoint reports to Device.OnWriteEvent, once per call. Since v0.13.0.
+WriteEvent is a fact Device.WritePoint reports to WriteOptions.OnEvent, once per call. Since v0.13.0.
 
 ### type WriteEventKind
 
@@ -1466,7 +1445,7 @@ WriteEventKind says what a WriteEvent reports. Since v0.13.0.
 const (
 	// WriteNotSent: WritePoint sent no write. Err says why: its own checks
 	// (ErrPointNotWritable, ErrPointNotFound, an *EncodeError), its read of
-	// the model, AuthorizeWrite (ErrWriteRefused), or the go-modbus client,
+	// the model, WriteOptions.Authorize (ErrWriteRefused), or the go-modbus client,
 	// which refused the function code before sending
 	// (modbus.ErrFunctionCodeNotAllowed).
 	WriteNotSent WriteEventKind = iota + 1
@@ -1488,3 +1467,35 @@ func (k WriteEventKind) String() string
 ```
 
 String returns the name of the kind.
+
+### type WriteOptions
+
+```go
+type WriteOptions struct {
+	// Authorize, when not nil, is asked by WritePoint about every write it
+	// is about to send, after its own checks, its read of the model and the
+	// encoding of the value, immediately before the Write Multiple Registers
+	// request: the decision point for what this client writes, by model and
+	// point, for a deployment that lets a component write only some
+	// controls (WMaxLimPct of model 123, say) or none. Returning nil sends
+	// the write. Returning an error refuses it: nothing is sent, and
+	// WritePoint returns an error matching ErrWriteRefused that wraps it. A
+	// panic in it is recovered and refuses the same way, as does a nil
+	// returned after ctx ended. It runs on the goroutine that called
+	// WritePoint, which it may block; ctx is WritePoint's. The PointWrite is
+	// a description: changing it changes nothing that is sent. Nil sends
+	// every write WritePoint's own checks allow. It is a supplemental
+	// decision: it can only refuse, and the go-modbus client's
+	// AllowedFunctionCodes applies after it.
+	Authorize func(ctx context.Context, w *PointWrite) error
+	// OnEvent, when not nil, receives one WriteEvent for every WritePoint
+	// call on a Device with a client: whether the write was not sent and
+	// why, acknowledged by the device, or failed after it may have been
+	// sent. It is called on the goroutine that called WritePoint, just
+	// before WritePoint returns; a panic in it is recovered and ignored,
+	// and nothing it does changes WritePoint's result.
+	OnEvent func(WriteEvent)
+}
+```
+
+WriteOptions configures Device.WritePoint, the one method that writes: who decides what it sends, and who is told what happened. Since v0.13.0.

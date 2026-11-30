@@ -7,7 +7,7 @@
 
 Decision points and security-relevant facts at the SunSpec layer, as otfabric/engineering policy 1.7 asks (SEC-R02, OBS-R02): a `Server` decides reads and writes by model and point, a `Device` decides what it writes, and both report what happened as typed values. Built on go-modbus v1.24.0. The policy pin moves to 1.7.
 
-All exported changes are additions. One behaviour of `ServerOptions.OnWrite` changes; it is listed under Breaking.
+All exported changes are additions (gorelease: compatible changes only); the client's hooks sit behind a pointer, `Device.WriteOptions`, so that `Device` stays comparable. One behaviour of `ServerOptions.OnWrite` changes; it is listed under Breaking.
 
 ### Breaking
 
@@ -18,8 +18,8 @@ All exported changes are additions. One behaviour of `ServerOptions.OnWrite` cha
 - `ServerOptions.OnRead`: the model-level decision point for reads, asked after the `Server`'s own checks with a `ServerRead` (client address and role, unit ID, function code, range, and the models the range covers as `ServerModelRef`), before any register is returned; for an application that serves the common model 1, or any other, to some clients only. It refuses with the Modbus exception it returns.
 - `ServerOptions.OnEvent` with `ServerEvent`, `ServerEventKind` and `ServerRefusal`: every client write the `Server` stored and every read or write it refused, with the reason (another unit, its own address checks, a read-only point among them, a decision's error, a decision that did not return, a late decision, a model that changed), the client, the request, the models and the decoded points. "Applied" means stored, not answered.
 - `ServerWrite.ClientRole`: the role of the client certificate go-modbus verified on `tcp+tls`, so that `OnWrite` can decide by a verified role instead of an address.
-- `Device.AuthorizeWrite` with `PointWrite` and `ErrWriteRefused`: the decision point for what a client writes, by model and point, asked by `WritePoint` with the encoded write immediately before it is sent. A refusal, a panic or an allow after the context ended sends nothing.
-- `Device.OnWriteEvent` with `WriteEvent` and `WriteEventKind`: what happened to each `WritePoint`: not sent and why, acknowledged by the device, or failed after it was handed to the client.
+- `Device.WriteOptions`, a `*WriteOptions`, with `Authorize`, `PointWrite` and `ErrWriteRefused`: the decision point for what a client writes, by model and point, asked by `WritePoint` with the encoded write immediately before it is sent. A refusal, a panic or an allow after the context ended sends nothing.
+- `WriteOptions.OnEvent` with `WriteEvent` and `WriteEventKind`: what happened to each `WritePoint`: not sent and why, acknowledged by the device, or failed after it was handed to the client.
 - `DiscoveryResult.Anomalies` with `DiscoveryAnomaly` and `DiscoveryAnomalyKind`: the discovery warnings as typed values, models without a schema and a chain cut off at `MaxModels`.
 - `devicefile.ServerOptions.OnRead` and `OnEvent`, passed on to the device `File.Server` builds.
 
@@ -33,7 +33,7 @@ All exported changes are additions. One behaviour of `ServerOptions.OnWrite` cha
 
 - `TestE2EServerRefuseAllSweep`: with `OnWrite` and `OnRead` refusing everything, every writable point of every registry model as served is written with FC 16 (and FC 06 where it is one register) and every model read, over loopback: each refused with the decision's exception, each decision asked once per request, each refusal reported, the device map unchanged.
 - `TestE2EServerFunctionCodeSweep`: function codes 0 to 255 as raw frames; only FC 03 reaches `OnRead` and only FC 06 and 16 `OnWrite`, no normal answer, nothing changes.
-- `TestE2EWritePointRefuseAllSweep`: with `AuthorizeWrite` refusing, no `WritePoint` of any top-level `RW` point of any registry model reaches the device.
+- `TestE2EWritePointRefuseAllSweep`: with `WriteOptions.Authorize` refusing, no `WritePoint` of any top-level `RW` point of any registry model reaches the device.
 - `TestServerDecisionDoesNotReturn` and `TestWritePointAuthorizeDoesNotReturn`: a decision that panics or calls `runtime.Goexit` refuses, the slot is freed (`MaxClients: 1`) and the next client or call is served.
 - `TestServerDecisionEndsWithItsContext` and `TestWritePointAuthorizeLate`: a decision that allows after the client left, after the server stopped, after it stopped the server itself, after the call's context ended or after the client was closed refuses; one asked with a context already done stands.
 - `TestServerEvents`, `TestServerEventsOfTheServerAlone`, `TestServerEventCannotChangeTheOutcome`, `TestWritePointEvents`, `TestDiscoveryAnomalies`: each fact from a real exchange with its kind and reason; a panicking or exiting observation changes no outcome.

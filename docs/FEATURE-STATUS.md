@@ -29,6 +29,6 @@ CI runs on Linux only (`ubuntu-latest`): amd64 on every pull request, and the te
 | Writes: function codes 06, 16 | ◐ `WritePoint`: one top-level `RW` point, FC 16 only | ✅ whole `RW` points | ✅ chaos, fuzz, interop |
 | Function codes 22, 23; coils and discrete inputs | — | — | n/a |
 | Device files (`devicefile`) | n/a | ✅ | fuzz |
-| Decision points by model and point | ✅ `Device.AuthorizeWrite` (writes; reads change nothing) | ✅ `ServerOptions.OnWrite`, `OnRead` | ✅ refuse-all sweeps |
-| Security-relevant facts as typed values | ✅ `Device.OnWriteEvent`, `DiscoveryResult.Anomalies` | ✅ `ServerOptions.OnEvent` | ✅ |
+| Decision points by model and point | ✅ `Device.WriteOptions.Authorize` (writes; reads change nothing) | ✅ `ServerOptions.OnWrite`, `OnRead` | ✅ refuse-all sweeps |
+| Security-relevant facts as typed values | ✅ `Device.WriteOptions.OnEvent`, `DiscoveryResult.Anomalies` | ✅ `ServerOptions.OnEvent` | ✅ |
 | Polling, subscription, caching | — | — | n/a |

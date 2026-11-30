@@ -11,9 +11,37 @@ import (
 	"github.com/otfabric/go-modbus"
 )
 
+// WriteOptions configures Device.WritePoint, the one method that writes: who
+// decides what it sends, and who is told what happened. Since v0.13.0.
+type WriteOptions struct {
+	// Authorize, when not nil, is asked by WritePoint about every write it
+	// is about to send, after its own checks, its read of the model and the
+	// encoding of the value, immediately before the Write Multiple Registers
+	// request: the decision point for what this client writes, by model and
+	// point, for a deployment that lets a component write only some
+	// controls (WMaxLimPct of model 123, say) or none. Returning nil sends
+	// the write. Returning an error refuses it: nothing is sent, and
+	// WritePoint returns an error matching ErrWriteRefused that wraps it. A
+	// panic in it is recovered and refuses the same way, as does a nil
+	// returned after ctx ended. It runs on the goroutine that called
+	// WritePoint, which it may block; ctx is WritePoint's. The PointWrite is
+	// a description: changing it changes nothing that is sent. Nil sends
+	// every write WritePoint's own checks allow. It is a supplemental
+	// decision: it can only refuse, and the go-modbus client's
+	// AllowedFunctionCodes applies after it.
+	Authorize func(ctx context.Context, w *PointWrite) error
+	// OnEvent, when not nil, receives one WriteEvent for every WritePoint
+	// call on a Device with a client: whether the write was not sent and
+	// why, acknowledged by the device, or failed after it may have been
+	// sent. It is called on the goroutine that called WritePoint, just
+	// before WritePoint returns; a panic in it is recovered and ignored,
+	// and nothing it does changes WritePoint's result.
+	OnEvent func(WriteEvent)
+}
+
 // PointWrite describes a write Device.WritePoint is about to send, as passed
-// to Device.AuthorizeWrite. It is a description that belongs to
-// AuthorizeWrite: changing it changes nothing that is sent. Since v0.13.0.
+// to WriteOptions.Authorize. It is a description that belongs to Authorize:
+// changing it changes nothing that is sent. Since v0.13.0.
 type PointWrite struct {
 	// UnitID is the unit ID the write is addressed to.
 	UnitID uint8
@@ -41,7 +69,7 @@ type WriteEventKind uint8
 const (
 	// WriteNotSent: WritePoint sent no write. Err says why: its own checks
 	// (ErrPointNotWritable, ErrPointNotFound, an *EncodeError), its read of
-	// the model, AuthorizeWrite (ErrWriteRefused), or the go-modbus client,
+	// the model, WriteOptions.Authorize (ErrWriteRefused), or the go-modbus client,
 	// which refused the function code before sending
 	// (modbus.ErrFunctionCodeNotAllowed).
 	WriteNotSent WriteEventKind = iota + 1
@@ -69,8 +97,8 @@ func (k WriteEventKind) String() string {
 	}
 }
 
-// WriteEvent is a fact Device.WritePoint reports to Device.OnWriteEvent, once
-// per call. Since v0.13.0.
+// WriteEvent is a fact Device.WritePoint reports to WriteOptions.OnEvent,
+// once per call. Since v0.13.0.
 type WriteEvent struct {
 	Kind WriteEventKind
 	// Err is why the write was not sent or failed; nil for
@@ -127,19 +155,19 @@ type DiscoveryAnomaly struct {
 	Address uint16
 }
 
-// errAuthorizeDidNotReturn is the event's Err while AuthorizeWrite runs: what
-// is reported when it calls runtime.Goexit.
-var errAuthorizeDidNotReturn = fmt.Errorf("%w: AuthorizeWrite did not return", ErrWriteRefused)
+// errAuthorizeDidNotReturn is the event's Err while Authorize runs: what is
+// reported when it calls runtime.Goexit.
+var errAuthorizeDidNotReturn = fmt.Errorf("%w: it did not return", ErrWriteRefused)
 
-// authorizeWrite asks AuthorizeWrite and returns nil when it allowed in
-// time, otherwise an error matching ErrWriteRefused.
-func (d *Device) authorizeWrite(ctx context.Context, w *PointWrite) (err error) {
+// authorize asks o.Authorize and returns nil when it allowed in time,
+// otherwise an error matching ErrWriteRefused.
+func (o *WriteOptions) authorize(ctx context.Context, w *PointWrite) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("%w: AuthorizeWrite panicked: %v", ErrWriteRefused, r)
+			err = fmt.Errorf("%w: it panicked: %v", ErrWriteRefused, r)
 		}
 	}()
-	if err := d.AuthorizeWrite(ctx, w); err != nil {
+	if err := o.Authorize(ctx, w); err != nil {
 		return fmt.Errorf("%w: %w", ErrWriteRefused, err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -148,17 +176,17 @@ func (d *Device) authorizeWrite(ctx context.Context, w *PointWrite) (err error) 
 	return nil
 }
 
-// emitWrite calls OnWriteEvent. A panic in it is recovered and ignored.
-func (d *Device) emitWrite(ev *WriteEvent) {
+// emit calls o.OnEvent. A panic in it is recovered and ignored.
+func (o *WriteOptions) emit(ev *WriteEvent) {
 	defer func() { _ = recover() }()
-	d.OnWriteEvent(*ev)
+	o.OnEvent(*ev)
 }
 
-// sendWrite asks AuthorizeWrite, when set, and sends the write, recording
-// the outcome in ev.
+// sendWrite asks WriteOptions.Authorize, when set, and sends the write,
+// recording the outcome in ev.
 func (d *Device) sendWrite(ctx context.Context, inst ModelInstance, name string, value any, current *DecodedPoint, addr uint16, regs []uint16, ev *WriteEvent) error {
 	ev.Address, ev.Registers = addr, slices.Clone(regs)
-	if d.AuthorizeWrite != nil {
+	if o := d.WriteOptions; o != nil && o.Authorize != nil {
 		var cur *DecodedPoint
 		if current != nil {
 			c := *current
@@ -169,7 +197,7 @@ func (d *Device) sendWrite(ctx context.Context, inst ModelInstance, name string,
 			Point: name, Value: value, Address: addr, Registers: slices.Clone(regs), Current: cur,
 		}
 		ev.Err = errAuthorizeDidNotReturn
-		if err := d.authorizeWrite(ctx, w); err != nil {
+		if err := o.authorize(ctx, w); err != nil {
 			ev.Err = err
 			return err
 		}

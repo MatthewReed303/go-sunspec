@@ -13,14 +13,14 @@ import (
 	"github.com/otfabric/go-modbus"
 )
 
-// The client's decision point for what it writes (Device.AuthorizeWrite), the
-// facts of WritePoint (Device.OnWriteEvent) and the typed discovery
+// The client's decision point for what it writes (WriteOptions.Authorize), the
+// facts of WritePoint (WriteOptions.OnEvent) and the typed discovery
 // anomalies, against SEC-R02 and OBS-R02 of the engineering policy.
 
-// TestE2EWritePointRefuseAllSweep: with AuthorizeWrite refusing everything,
+// TestE2EWritePointRefuseAllSweep: with Authorize refusing everything,
 // no write WritePoint can issue, to any read-write point of any model of the
 // registry as served, reaches the device. Every write that passes
-// WritePoint's own checks is put to AuthorizeWrite once, as encoded.
+// WritePoint's own checks is put to Authorize once, as encoded.
 func TestE2EWritePointRefuseAllSweep(t *testing.T) {
 	ctx := testCtx(t)
 	ids := registryIDs()
@@ -40,13 +40,13 @@ func TestE2EWritePointRefuseAllSweep(t *testing.T) {
 		}
 		var calls, askedHere int
 		var last *PointWrite
-		dev.AuthorizeWrite = func(_ context.Context, w *PointWrite) error {
+		wo(dev).Authorize = func(_ context.Context, w *PointWrite) error {
 			calls++
 			last = w
 			return errors.New("this component writes nothing")
 		}
 		var evs []WriteEvent
-		dev.OnWriteEvent = func(e WriteEvent) { evs = append(evs, e) }
+		wo(dev).OnEvent = func(e WriteEvent) { evs = append(evs, e) }
 		for _, inst := range dev.Discovery.Models {
 			dm, err := dev.ReadModel(ctx, inst)
 			if err != nil {
@@ -61,7 +61,7 @@ func TestE2EWritePointRefuseAllSweep(t *testing.T) {
 				switch {
 				case errors.Is(err, ErrPointNotWritable):
 					// A count point, or a model the encoder cannot lay out
-					// as the device does: refused before AuthorizeWrite.
+					// as the device does: refused before Authorize.
 					notWritable++
 					continue
 				case !errors.Is(err, ErrWriteRefused):
@@ -81,13 +81,21 @@ func TestE2EWritePointRefuseAllSweep(t *testing.T) {
 			t.Fatalf("models %d..%d: %d writes reached the device", ids[start], ids[end-1], serverWrites.Load())
 		}
 		if calls != askedHere {
-			t.Fatalf("models %d..%d: AuthorizeWrite asked %d times for %d writes", ids[start], ids[end-1], calls, askedHere)
+			t.Fatalf("models %d..%d: Authorize asked %d times for %d writes", ids[start], ids[end-1], calls, askedHere)
 		}
 		asked += askedHere
 	}
 	if asked < 500 {
-		t.Errorf("%d writes put to AuthorizeWrite (%d refused before), want at least 500", asked, notWritable)
+		t.Errorf("%d writes put to Authorize (%d refused before), want at least 500", asked, notWritable)
 	}
+}
+
+// wo returns the WriteOptions of d, which it gives it when it has none.
+func wo(d *Device) *WriteOptions {
+	if d.WriteOptions == nil {
+		d.WriteOptions = &WriteOptions{}
+	}
+	return d.WriteOptions
 }
 
 // countingCtl serves the ctl model and counts the writes that reach it.
@@ -101,7 +109,7 @@ func countingCtl(t *testing.T) (*Device, *Server, *atomic.Int64) {
 	return dev, srv, &n
 }
 
-// TestWritePointAuthorizeDoesNotReturn: an AuthorizeWrite that panics
+// TestWritePointAuthorizeDoesNotReturn: an Authorize that panics
 // refuses; one that calls runtime.Goexit ends the caller's goroutine with
 // nothing sent; the Device goes on.
 func TestWritePointAuthorizeDoesNotReturn(t *testing.T) {
@@ -109,19 +117,19 @@ func TestWritePointAuthorizeDoesNotReturn(t *testing.T) {
 	ctx := testCtx(t)
 	ctl := dev.Discovery.Models[0]
 	var evs []WriteEvent
-	dev.OnWriteEvent = func(e WriteEvent) { evs = append(evs, e) }
+	wo(dev).OnEvent = func(e WriteEvent) { evs = append(evs, e) }
 
-	dev.AuthorizeWrite = func(context.Context, *PointWrite) error { panic("decision failure") }
+	wo(dev).Authorize = func(context.Context, *PointWrite) error { panic("decision failure") }
 	if _, err := dev.WritePoint(ctx, ctl, "Rw", 33); !errors.Is(err, ErrWriteRefused) {
-		t.Fatalf("panicking AuthorizeWrite: %v, want ErrWriteRefused", err)
+		t.Fatalf("panicking Authorize: %v, want ErrWriteRefused", err)
 	}
 
-	dev.AuthorizeWrite = func(context.Context, *PointWrite) error { runtime.Goexit(); return nil }
+	wo(dev).Authorize = func(context.Context, *PointWrite) error { runtime.Goexit(); return nil }
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		_, _ = dev.WritePoint(ctx, ctl, "Rw", 34)
-		t.Error("WritePoint returned after AuthorizeWrite called Goexit")
+		t.Error("WritePoint returned after Authorize called Goexit")
 	}()
 	recv(t, done, "the goroutine to end")
 
@@ -132,13 +140,13 @@ func TestWritePointAuthorizeDoesNotReturn(t *testing.T) {
 		evs[1].Kind != WriteNotSent || !errors.Is(evs[1].Err, ErrWriteRefused) {
 		t.Fatalf("events %+v, want two refusals", evs)
 	}
-	dev.AuthorizeWrite = nil
+	wo(dev).Authorize = nil
 	if p, err := dev.WritePoint(ctx, ctl, "Rw", 35); err != nil || p.RawValue != uint16(35) {
 		t.Fatalf("WritePoint afterwards: %v, %v", p, err)
 	}
 }
 
-// TestWritePointAuthorizeLate: an AuthorizeWrite that allows after the
+// TestWritePointAuthorizeLate: an Authorize that allows after the
 // call's context ended has refused; one that closes the client and allows
 // sends nothing either.
 func TestWritePointAuthorizeLate(t *testing.T) {
@@ -146,11 +154,11 @@ func TestWritePointAuthorizeLate(t *testing.T) {
 	ctl := dev.Discovery.Models[0]
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	dev.AuthorizeWrite = func(context.Context, *PointWrite) error { cancel(); return nil }
+	wo(dev).Authorize = func(context.Context, *PointWrite) error { cancel(); return nil }
 	if _, err := dev.WritePoint(ctx, ctl, "Rw", 33); !errors.Is(err, ErrWriteRefused) || !errors.Is(err, context.Canceled) {
 		t.Fatalf("allowed after the context ended: %v, want ErrWriteRefused and context.Canceled", err)
 	}
-	dev.AuthorizeWrite = func(context.Context, *PointWrite) error { return dev.Client.Close() }
+	wo(dev).Authorize = func(context.Context, *PointWrite) error { return dev.Client.Close() }
 	if _, err := dev.WritePoint(testCtx(t), ctl, "Rw", 34); !errors.Is(err, modbus.ErrClientNotOpen) {
 		t.Fatalf("allowed after the client was closed: %v, want modbus.ErrClientNotOpen", err)
 	}
@@ -160,7 +168,7 @@ func TestWritePointAuthorizeLate(t *testing.T) {
 }
 
 // TestWritePointEvents: each outcome of WritePoint is reported once, from a
-// real exchange, and a panicking OnWriteEvent changes nothing.
+// real exchange, and a panicking OnEvent changes nothing.
 func TestWritePointEvents(t *testing.T) {
 	dev, _ := writeTarget(t, ctlServer(t, &ServerOptions{OnWrite: func(_ context.Context, w *ServerWrite) error {
 		if w.Registers[0] == 99 {
@@ -171,7 +179,7 @@ func TestWritePointEvents(t *testing.T) {
 	ctx := testCtx(t)
 	ctl := dev.Discovery.Models[0]
 	var evs []WriteEvent
-	dev.OnWriteEvent = func(e WriteEvent) { evs = append(evs, e); panic("observer failure") }
+	wo(dev).OnEvent = func(e WriteEvent) { evs = append(evs, e); panic("observer failure") }
 
 	if p, err := dev.WritePoint(ctx, ctl, "Rw", 33); err != nil || p.RawValue != uint16(33) {
 		t.Fatalf("acknowledged write: %v, %v", p, err)
@@ -213,7 +221,7 @@ func TestWritePointEvents(t *testing.T) {
 	// anything is sent, and so reported.
 	ro, _ := writeTarget(t, ctlServer(t, nil), modbus.Config{AllowedFunctionCodes: ReadFunctionCodes()})
 	var roEvs []WriteEvent
-	ro.OnWriteEvent = func(e WriteEvent) { roEvs = append(roEvs, e) }
+	wo(ro).OnEvent = func(e WriteEvent) { roEvs = append(roEvs, e) }
 	if _, err := ro.WritePoint(ctx, ro.Discovery.Models[0], "Rw", 1); !errors.Is(err, modbus.ErrFunctionCodeNotAllowed) {
 		t.Fatalf("read-only client: %v", err)
 	}
@@ -227,12 +235,12 @@ func TestWritePointEvents(t *testing.T) {
 	}
 }
 
-// TestWritePointAuthorizeInput: what AuthorizeWrite changes in its
+// TestWritePointAuthorizeInput: what Authorize changes in its
 // PointWrite is not sent.
 func TestWritePointAuthorizeInput(t *testing.T) {
 	dev, srv, _ := countingCtl(t)
 	ctl := dev.Discovery.Models[0]
-	dev.AuthorizeWrite = func(_ context.Context, w *PointWrite) error {
+	wo(dev).Authorize = func(_ context.Context, w *PointWrite) error {
 		if w.Value != 33 || w.Current.RawValue != uint16(22) || w.UnitID != 1 {
 			t.Errorf("PointWrite %+v", w)
 		}
