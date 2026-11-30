@@ -1,5 +1,41 @@
 # go-sunspec Releases
 
+## v0.14.0
+
+**Date:** 2026-11-30
+**Previous release:** v0.13.0
+
+Closes the two limitations v0.13.0 listed because go-modbus could not provide them (otfabric/engineering `audit/reviews/policy-1.7/go-sunspec.md`, "Deferred"): a `ServerEvent` is keyed by go-modbus's `ConnectionID` and `RequestSeq` of its request, and a decision of `OnWrite` or `OnRead` ends as go-modbus's own decision points end, on the server's stop or `CloseConnection`, not on a client that leaves. Built on go-modbus v1.25.0, which hands a request handler both. Nothing changes on the wire.
+
+All exported changes are additions (gorelease: compatible changes only). One behaviour of `OnWrite` and `OnRead` changes; it is listed under Breaking.
+
+### Breaking
+
+- **A client that leaves no longer ends a decision.** An `OnWrite` that allows after its client disconnected (while it ran) now has its write stored, and reported `ServerWriteApplied`; an `OnRead` that allows then is served. Up to v0.13.0 both were refused with exception 4 and `RefusedDecisionEnded`, because the `Server` could not tell a client that left from a stop. This is how go-modbus's own `ServerConfig.Authorizer` decides, and how a request go-modbus read before the client left is served. A decision that allows after the server stopped or the connection was closed is still refused, now also when its client had left first (v0.13.0 refused that too). Called directly with a context that is not go-modbus's, nothing changes. Consumer assessment: sunspecctl's `serve` uses `OnWrite` to keep the write and returns nil at once, so it now stores, and prints, a write whose client left in that instant; sunspec-explorer and sunspec-interop do not use `OnWrite` or `OnRead`. An `OnWrite` that must not store a write nobody waits for refuses when `context.Cause(ctx)` matches `modbus.ErrConnectionEnded`.
+
+### Added
+
+- `ServerEvent.ConnectionID` and `ServerEvent.RequestSeq`: go-modbus's identifiers of the request, the same as in its `ServerPDUExchange`, `AuthorizationDecisionEvent.Request` and `ProtocolViolation`, so that a SunSpec-layer fact joins go-modbus's reports of the request by key instead of by address and order.
+- `ServerRead.ConnectionID`, `ServerRead.RequestSeq`, `ServerWrite.ConnectionID`, `ServerWrite.RequestSeq`: the same keys in what a decision is asked about, for a decision that records itself (or calls `CloseConnection` on the connection).
+
+### Changed
+
+- Built on go-modbus v1.25.0 (was v1.24.0) (go-modbus RELEASE.md, v1.25.0): the request structs carry `ConnectionID` and `RequestSeq`, the handler context carries a cause (`ErrServerStopped`, `ErrConnectionClosed`, `ErrConnectionEnded`), and `modbus.DecisionEnded` reports a stop or a close. The `Server` asks `modbus.DecisionEnded` when a decision returns. Nothing else of go-modbus changes for a `Server` or a `Device`.
+- The Release workflow uses `go-package-release.yml` of otfabric/.github v3.9.0 (was v3.8.0), which refuses release notes marked as a draft.
+- `RefusedDecisionEnded` documents the events that now produce it: the server's stop, `CloseConnection`, or, called directly, a context cancelled while the decision ran.
+
+### Tests
+
+- `TestServerDecisionEndsWithItsContext`: a client that leaves (the write is stored), the server stops (`OnWrite`, `OnRead`), `CloseConnection` of the decision's connection, a client that leaves and then the server stops (refused), a decision that stops the server itself; called directly, a context cancelled while `OnWrite` runs (refused), one cancelled with go-modbus's cause for an ended connection (stored), one already done (stored).
+- `TestServerFactKeys`: over a real exchange, the `ConnectionID` and `RequestSeq` of a stored write, a read refused by `OnRead` and a write refused by the `Server`'s checks, in the `ServerEvent`, `ServerRead` and `ServerWrite`, equal those of go-modbus's `ServerPDUExchange` of the same request.
+- `TestServerHotPathAllocationBudget` holds with the keys: 1, 0 and 31 allocations with nothing set, as at v0.13.0 (go1.27.4).
+
+### Documentation
+
+- API.md (the `OnWrite` contract, reads, events), docs/api, docs/FEATURE-STATUS.md at v0.14.0, ERRORS.md, OBSERVABILITY.md, SECURITY.md; LIMITATIONS.md no longer lists the two limitations, and says that a decision whose client left is decided.
+
+---
+
 ## v0.13.0
 
 **Date:** 2026-11-30

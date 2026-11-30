@@ -141,7 +141,7 @@ A `Server` reports problems to Modbus clients as exceptions, not as Go errors:
 | Write refused by `ServerOptions.OnWrite` | The error it returned; server device failure (4) when that is not a Modbus exception |
 | Write whose model changed while `ServerOptions.OnWrite` ran (another client write, an update) | 4, server device failure; nothing changes (since v0.11.0). The client may send the write again |
 | Read refused by `ServerOptions.OnRead` | The error it returned; server device failure (4) when that is not a Modbus exception; no register is returned (since v0.13.0) |
-| `ServerOptions.OnWrite` or `OnRead` allows after the request's context was cancelled while it ran (the client left, the server stopped, the connection was closed) | 4, server device failure, which go-modbus does not send after a stop or a close; nothing changes (since v0.13.0; before, a late `OnWrite` allow took effect) |
+| `ServerOptions.OnWrite` or `OnRead` allows after the server stopped or the connection was closed (`modbus.DecisionEnded`), or, called directly, after a context that is not go-modbus's was cancelled while it ran | 4, server device failure, which go-modbus does not send after a stop or a close; nothing changes (since v0.13.0; before, a late `OnWrite` allow took effect). A client that left does not end a decision (since v0.14.0; v0.13.0 refused it too) |
 | `ServerOptions.OnWrite` or `OnRead` panics, behind a go-modbus server | 4, server device failure (go-modbus recovers it and logs it); nothing changes |
 | `ServerOptions.OnWrite` or `OnRead` calls `runtime.Goexit`, behind a go-modbus server | No answer: go-modbus v1.24.0 closes the connection and frees its slot; nothing changes |
 

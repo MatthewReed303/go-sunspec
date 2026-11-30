@@ -533,13 +533,13 @@ with the `Server` locked and must not call its methods.
 | Question | Answer |
 |---|---|
 | Which goroutine | The go-modbus goroutine that serves the client's connection. Requests of other connections, reads and writes, are served while `OnWrite` runs; the next request of the same connection waits. Writes on different connections call `OnWrite` at the same time: an `OnWrite` that keeps state of its own protects it (before v0.11.0 the `Server`'s lock made the calls take turns) |
-| May it block | Yes. `ctx` is the connection's context: go-modbus cancels it when the connection ends or the server shuts down |
+| May it block | Yes. `ctx` is the connection's context: go-modbus cancels it when the connection ends or the server shuts down, and `context.Cause(ctx)` says which (`modbus.ErrConnectionEnded`, `modbus.ErrServerStopped`, `modbus.ErrConnectionClosed`; go-modbus v1.25.0) |
 | Which `Server` methods may it call | All of them. `UnitID`, `BaseAddress`, `RegType` and `Models` never wait; `Model` returns the model as it is before the write. An update of the model being written (`SetPoint`, `SetValues`, `Update`, `SetRegisters`) makes the write fail, see the next row |
 | When does the write take effect | When `OnWrite` returns nil and the model has not changed since the write was checked. When another client write or an update changed that model in between, the write is refused with `modbus.ErrServerDeviceFailure` (exception 4) and nothing changes: `OnWrite` may then have seen a write that did not take effect. Changes of other models do not matter |
 | May it change the `ServerWrite` | Yes, to no effect: `Registers`, `Points` and `Model` (its `RawRegisters` included) are copies that belong to `OnWrite`. What is stored is what the client wrote |
 | What a panic or `runtime.Goexit` does | Behind a go-modbus server (`Serve`, `modbus.NewServer`), go-modbus recovers a panic, logs it with its stack at error level and answers exception 4; after a `runtime.Goexit` go-modbus v1.24.0 closes the connection and frees its slot. The write does not take effect, it is reported to `OnEvent` as `RefusedDecisionFailed`, and the `Server` keeps serving. A direct caller of `HandleHoldingRegisters` gets the panic |
 | What the client holds meanwhile | Its connection, its go-modbus `MaxClients` slot and per-host count, and the requests it sent after this one, which wait |
-| What ends a pending decision | The request's context: cancelled when the client disconnects, the server stops (`Shutdown`, `Stop`, the end of `Serve`'s context) or the application closes the connection (`modbus.Server.CloseConnection`). An `OnWrite` that returns nil after it was cancelled while `OnWrite` ran has refused: exception 4, nothing changes, `RefusedDecisionEnded` (since v0.13.0; before, the write took effect). A write whose context was already done when `OnWrite` was called, one the client sent before it left, is decided as go-modbus serves it: the answer stands. This differs from go-modbus's `ServerConfig.Authorizer`, which a client that leaves does not end: the `Server` is told only that its context ended, not why |
+| What ends a pending decision | What ends go-modbus's own decisions (`ServerConfig.Authorizer`): the server's stop (`Shutdown`, `Stop`, the end of `Serve`'s context) and `modbus.Server.CloseConnection` of the connection. An `OnWrite` that returns nil after either, also when its client had left before, has refused: exception 4, nothing changes, `RefusedDecisionEnded` (since v0.13.0; before, the write took effect). The `Server` asks `modbus.DecisionEnded(ctx)` when the decision returns. A client that disconnects does not end a decision: a write go-modbus read from it is decided and, allowed, stored, as go-modbus serves it (since v0.14.0; v0.13.0 refused a write whose client left while `OnWrite` ran, as it could not tell the events apart). Called directly with a context that is not go-modbus's, a decision ends when that context is cancelled while `OnWrite` runs (unless its cause matches `modbus.ErrConnectionEnded`); one already done when `OnWrite` was called stands |
 | Kind | Supplemental: it runs after the `Server`'s checks (and after go-modbus's `Authorizer`) and can only refuse |
 | What it grants | One write; the next one is asked again |
 | When it calls `Stop` or `Shutdown` | The stop cancels the context of every connection, its own included, so a write it then allows has refused (`RefusedDecisionEnded`); go-modbus does not answer it |
@@ -551,7 +551,8 @@ A `Server` without `OnWrite` applies a write in one step, as before.
 `OnRead` (since v0.13.0) is asked about every read that passed the `Server`'s
 own checks (unit ID, register type, range inside the map), before a register
 is returned: the place to serve the common model 1, or any other, to some
-clients only. It gets a `ServerRead` (client address and role, unit ID,
+clients only. It gets a `ServerRead` (client address and role, go-modbus's
+`ConnectionID` and `RequestSeq` of the request, unit ID,
 function code, range, and the models the range covers by index and ID) and
 refuses with the Modbus exception it returns (`modbus.ErrIllegalDataAddress`,
 the answer the `Server` gives for an address it does not serve). It has the
@@ -578,14 +579,19 @@ coils, discrete inputs and every other function code are refused with exception
 by what: `RefusedUnit`, `RefusedAddress` (its own checks, a read-only point
 among them), `RefusedByDecision`, `RefusedDecisionFailed`,
 `RefusedDecisionEnded`, `RefusedModelChanged`. An event carries the client's
-address and role, the request's unit ID, function code and range, the models
+address and role, go-modbus's `ConnectionID` and `RequestSeq` of the request
+(since v0.14.0), the request's unit ID, function code and range, the models
 the range covers, and for a write that passed the checks the points it
 covers, decoded. "Applied" means stored in the served registers: the answer is
 go-modbus's to write, and the client may never receive it. Reads that are
-served are not reported; go-modbus reports every request. go-modbus gives a
-handler no `ConnectionID` or `RequestSeq`, so an event is joined to the
-go-modbus facts by the client's address and the order of the connection's
-requests.
+served are not reported; go-modbus reports every request. An event joins
+go-modbus's reports of the same request by key: its `ConnectionID` and
+`RequestSeq` are those of `modbus.ServerPDUExchange`,
+`modbus.AuthorizationDecisionEvent.Request` and `modbus.ProtocolViolation`
+(go-modbus v1.25.0 hands them to the handler). `ServerRead` and `ServerWrite`
+carry them too, so a decision can be recorded with its key. Before v0.14.0 an
+event was joined by the client's address and the order of the connection's
+requests. Neither is a metric label.
 
 `OnEvent` is called synchronously on the goroutine that serves the request,
 after the outcome is decided and before go-modbus writes the answer: the next
