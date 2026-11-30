@@ -75,9 +75,11 @@ type ServerOptions struct {
 	// OnWrite at the same time, so an OnWrite that keeps state of its own
 	// protects it. ctx is the connection's context, which go-modbus cancels
 	// when the client disconnects, when the server stops and when the
-	// application closes the connection (modbus.Server.CloseConnection); it
-	// has no deadline, and nothing stops an OnWrite that ignores it. OnWrite
-	// may block and may call every method of the Server.
+	// application closes the connection (modbus.Server.CloseConnection),
+	// and context.Cause(ctx) says which (modbus.ErrConnectionEnded,
+	// modbus.ErrServerStopped, modbus.ErrConnectionClosed); it has no
+	// deadline, and nothing stops an OnWrite that ignores it. OnWrite may
+	// block and may call every method of the Server.
 	//
 	// The write takes effect when OnWrite returns nil and the model has not
 	// changed since the write was checked. When another client write, an
@@ -86,12 +88,17 @@ type ServerOptions struct {
 	// modbus.ErrServerDeviceFailure (exception 4) and nothing changes:
 	// OnWrite may have seen a write that never took effect.
 	//
-	// A decision ends with the request's context: an OnWrite that returns nil
-	// after ctx was cancelled while it ran has refused, and the write is
-	// refused with modbus.ErrServerDeviceFailure (since v0.13.0; before, it
-	// took effect). A write whose context was already cancelled when OnWrite
-	// was called, one the client sent before it left, is decided as go-modbus
-	// serves it: OnWrite's answer stands.
+	// A decision ends as go-modbus's own decision points end: with the
+	// server's stop (Shutdown, Stop, the end of Serve's context) and with
+	// modbus.Server.CloseConnection of its connection. An OnWrite that
+	// returns nil after either, also when it began before, has refused, and
+	// the write is refused with modbus.ErrServerDeviceFailure (since v0.13.0;
+	// before, it took effect). A client that disconnects does not end it: a
+	// write go-modbus read from it is decided and, allowed, stored, as
+	// go-modbus serves it (since v0.14.0; v0.13.0 refused a write whose
+	// client left while OnWrite ran). Called directly with a context that is
+	// not go-modbus's, a decision ends when that context is cancelled while
+	// OnWrite runs; one already cancelled when OnWrite was called stands.
 	//
 	// The ServerWrite belongs to OnWrite: changing it, its Points or its
 	// Model changes nothing that is stored.
@@ -117,8 +124,9 @@ type ServerOptions struct {
 	// the Server gives for an address it does not serve; an error that is
 	// not a Modbus exception is reported as a server device failure), and no
 	// register is returned. It runs where OnWrite runs, with the same
-	// context, and a decision that allows after its context was cancelled
-	// while it ran, panics or calls runtime.Goexit refuses as for OnWrite.
+	// context, and a decision that allows after the server stopped or the
+	// connection was closed, panics or calls runtime.Goexit refuses as for
+	// OnWrite.
 	// Nil, the default, serves every read. Since v0.13.0.
 	OnRead func(ctx context.Context, r *ServerRead) error
 	// OnEvent, when not nil, receives a ServerEvent for every client write
@@ -147,6 +155,10 @@ type ServerWrite struct {
 	// served at all); empty on tcp and for a certificate without a usable
 	// role. Since v0.13.0.
 	ClientRole string
+	// ConnectionID and RequestSeq identify the request as in ServerRead.
+	// Since v0.14.0.
+	ConnectionID modbus.ConnectionID
+	RequestSeq   uint64
 	// ModelIndex is the position of the written model in the device's chain,
 	// starting at 0.
 	ModelIndex int
@@ -616,6 +628,7 @@ func (s *Server) HandleHoldingRegisters(ctx context.Context, req *modbus.Holding
 	}
 	a := access{
 		clientAddr: req.ClientAddr, clientRole: req.ClientRole,
+		connID: req.ConnectionID, seq: req.RequestSeq,
 		unitID: req.UnitID, fc: req.FunctionCode, addr: req.Addr, quantity: req.Quantity, write: req.IsWrite,
 	}
 	if req.IsWrite {
@@ -646,6 +659,7 @@ func (s *Server) HandleInputRegisters(ctx context.Context, req *modbus.InputRegi
 	}
 	a := access{
 		clientAddr: req.ClientAddr, clientRole: req.ClientRole,
+		connID: req.ConnectionID, seq: req.RequestSeq,
 		unitID: req.UnitID, fc: req.FunctionCode, addr: req.Addr, quantity: req.Quantity,
 	}
 	if err := s.unit(req.UnitID); err != nil {
@@ -755,13 +769,15 @@ func (s *Server) write(ctx context.Context, a *access, args []uint16) error {
 	dm, _ := DecodeModel(slices.Clone(regs), m.schema, addr)
 	values := dm.Values()
 	w := &ServerWrite{
-		ClientAddr: a.clientAddr,
-		ClientRole: a.clientRole,
-		ModelIndex: index,
-		ModelID:    m.id,
-		Address:    a.addr,
-		Registers:  append([]uint16(nil), args...),
-		Model:      dm,
+		ClientAddr:   a.clientAddr,
+		ClientRole:   a.clientRole,
+		ConnectionID: a.connID,
+		RequestSeq:   a.seq,
+		ModelIndex:   index,
+		ModelID:      m.id,
+		Address:      a.addr,
+		Registers:    append([]uint16(nil), args...),
+		Model:        dm,
 	}
 	dm.Group.Walk(func(g *DecodedGroup) {
 		for i := range g.Points {

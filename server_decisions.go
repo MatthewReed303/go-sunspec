@@ -4,6 +4,7 @@ package sunspec
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/otfabric/go-modbus"
@@ -20,6 +21,15 @@ type ServerRead struct {
 	// connection, which go-modbus verified during the handshake; empty on
 	// tcp and for a certificate without a usable role.
 	ClientRole string
+	// ConnectionID and RequestSeq are go-modbus's identifiers of the request:
+	// the connection it arrived on and its position among the requests read
+	// from it, as go-modbus's own reports of the same request carry them
+	// (modbus.AuthorizationRequest, AuthorizationDecisionEvent,
+	// ServerPDUExchange). Only the pair identifies a request; neither is a
+	// metric label. Zero when the Server is called directly with a request
+	// that has none. Since v0.14.0.
+	ConnectionID modbus.ConnectionID
+	RequestSeq   uint64
 	// UnitID is the unit ID the request is addressed to: the Server's.
 	UnitID uint8
 	// FunctionCode is modbus.FCReadHoldingRegisters or
@@ -96,10 +106,12 @@ const (
 	// or called runtime.Goexit. go-modbus answers a panic with exception 4
 	// and closes the connection after a Goexit. Err is nil.
 	RefusedDecisionFailed
-	// RefusedDecisionEnded: OnWrite or OnRead allowed, but the request's
-	// context was cancelled while it ran (the client left, the server
-	// stopped, the application closed the connection). Exception 4, which
-	// go-modbus does not send after a stop or a close.
+	// RefusedDecisionEnded: OnWrite or OnRead allowed, but after an event
+	// that ends a decision: the server stopped or the application closed the
+	// connection (modbus.DecisionEnded), or a context that is not
+	// go-modbus's was cancelled while it ran. A client that left does not
+	// end a decision (since v0.14.0). Exception 4, which go-modbus does not
+	// send after a stop or a close.
 	RefusedDecisionEnded
 	// RefusedModelChanged: the model changed while OnWrite ran (another
 	// write, an update), so the write OnWrite allowed is not the one that
@@ -131,10 +143,11 @@ func (r ServerRefusal) String() string {
 // write it stored, or a client read or write it refused. Since v0.13.0.
 //
 // It is the model-level counterpart of what go-modbus reports for the same
-// request (ServerConfig.Metrics, Authorizer decisions, PDUTap). go-modbus
-// does not give a request handler its ConnectionID or RequestSeq, so a
-// ServerEvent carries the client's address and role instead, and is joined
-// to the go-modbus facts by those and by order on the connection.
+// request (ServerConfig.Metrics, Authorizer decisions, PDUTap), and joins
+// them by key: ConnectionID and RequestSeq are those of the go-modbus
+// reports of the same request (since v0.14.0; before, a ServerEvent was
+// joined by the client's address and the order of the connection's
+// requests).
 type ServerEvent struct {
 	Kind ServerEventKind
 	// Refusal says why a request was refused; zero for ServerWriteApplied.
@@ -148,6 +161,10 @@ type ServerEvent struct {
 	// ClientAddr and ClientRole identify the client as in ServerRead.
 	ClientAddr string
 	ClientRole string
+	// ConnectionID and RequestSeq identify the request as in ServerRead.
+	// Since v0.14.0.
+	ConnectionID modbus.ConnectionID
+	RequestSeq   uint64
 	// UnitID, FunctionCode, Address and Quantity are those of the request.
 	UnitID       uint8
 	FunctionCode modbus.FunctionCode
@@ -166,6 +183,8 @@ type ServerEvent struct {
 // access describes the request being served, for decisions and events.
 type access struct {
 	clientAddr, clientRole string
+	connID                 modbus.ConnectionID
+	seq                    uint64
 	unitID                 uint8
 	fc                     modbus.FunctionCode
 	addr, quantity         uint16
@@ -210,6 +229,7 @@ func (s *Server) emit(a *access, kind ServerEventKind, why ServerRefusal, err er
 	ev := ServerEvent{
 		Kind: kind, Refusal: why, Err: err,
 		ClientAddr: a.clientAddr, ClientRole: a.clientRole,
+		ConnectionID: a.connID, RequestSeq: a.seq,
 		UnitID: a.unitID, FunctionCode: a.fc, Address: a.addr, Quantity: a.quantity,
 		Points: points,
 	}
@@ -223,14 +243,11 @@ func (s *Server) emit(a *access, kind ServerEventKind, why ServerRefusal, err er
 // decide asks a decision point, fn, and returns nil when it allowed in time.
 // Otherwise it reports the refusal and returns the error the request is
 // answered with: the decision's error; modbus.ErrServerDeviceFailure for a
-// decision that allowed after the request's context was cancelled while it
-// ran. A decision that panics or calls runtime.Goexit is reported as failed
-// and not recovered: go-modbus answers the panic with exception 4 and closes
-// the connection after the Goexit, and nothing of the request takes effect.
+// decision that allowed after an event that ends it (see decisionEnded). A
+// decision that panics or calls runtime.Goexit is reported as failed and not
+// recovered: go-modbus answers the panic with exception 4 and closes the
+// connection after the Goexit, and nothing of the request takes effect.
 func (s *Server) decide(ctx context.Context, a *access, points []DecodedPoint, fn func() error) error {
-	// A request whose context was already done when it was dispatched (the
-	// client left after sending it) is decided as go-modbus serves it; one
-	// whose context ends while the decision runs is not granted.
 	endedBefore := ctx.Err() != nil
 	returned := false
 	defer func() {
@@ -243,16 +260,36 @@ func (s *Server) decide(ctx context.Context, a *access, points []DecodedPoint, f
 	if err != nil {
 		return s.refuse(a, RefusedByDecision, err, points)
 	}
-	if !endedBefore && ctx.Err() != nil {
+	if decisionEnded(ctx, endedBefore) {
 		return s.refuse(a, RefusedDecisionEnded, modbus.ErrServerDeviceFailure, points)
 	}
 	return nil
+}
+
+// decisionEnded reports whether a decision that returned on ctx has ended,
+// as go-modbus's own decision points end: when the server stopped or the
+// application closed the connection, at any time before the decision
+// returned (modbus.DecisionEnded, which also sees a stop after the client
+// left). A client that left does not end it: go-modbus cancels the context
+// then with a cause that matches modbus.ErrConnectionEnded, and serves the
+// requests already read. A context that is not go-modbus's (the Server
+// called directly) ends a decision when it is cancelled while the decision
+// runs; one already done when it was called (endedBefore) does not.
+func decisionEnded(ctx context.Context, endedBefore bool) bool {
+	if modbus.DecisionEnded(ctx) != nil {
+		return true
+	}
+	if endedBefore || ctx.Err() == nil {
+		return false
+	}
+	return !errors.Is(context.Cause(ctx), modbus.ErrConnectionEnded)
 }
 
 // decideRead asks OnRead about a read inside the device map.
 func (s *Server) decideRead(ctx context.Context, a *access) error {
 	r := &ServerRead{
 		ClientAddr: a.clientAddr, ClientRole: a.clientRole,
+		ConnectionID: a.connID, RequestSeq: a.seq,
 		UnitID: a.unitID, FunctionCode: a.fc, Address: a.addr, Quantity: a.quantity,
 		Models: s.modelsIn(a.lo, a.hi),
 	}

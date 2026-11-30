@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"reflect"
@@ -353,40 +354,64 @@ func TestServerDecisionDoesNotReturn(t *testing.T) {
 	}
 }
 
-// TestServerDecisionEndsWithItsContext: a decision that allows after the
-// request's context was cancelled while it ran has refused (the client
-// left, the server stopped); one asked with a context that was already done
-// stands.
+// TestServerDecisionEndsWithItsContext: a decision ends as go-modbus's own
+// decision points end. One that allows after the server stopped or the
+// connection was closed has refused, also when its client had left before;
+// one whose client left stands, and its write is stored. Called directly, a
+// context cancelled while the decision runs ends it, unless go-modbus's
+// cause says the connection ended; one already done stands.
 func TestServerDecisionEndsWithItsContext(t *testing.T) {
+	stop := func(ms *modbus.Server, _ *modbus.Client, _ *ServerWrite) { go func() { _ = ms.Stop() }() }
+	leave := func(_ *modbus.Server, c *modbus.Client, _ *ServerWrite) { _ = c.Close() }
 	for _, tc := range []struct {
 		name  string
 		write bool
-		end   func(ms *modbus.Server, c *modbus.Client)
+		// end ends the decision's context; nil: the decision stops the
+		// server itself.
+		end func(ms *modbus.Server, c *modbus.Client, w *ServerWrite)
+		// thenStop: once the context ended, the server stops while the
+		// decision still runs.
+		thenStop bool
+		ended    bool
 	}{
-		{"OnWrite, client leaves", true, func(_ *modbus.Server, c *modbus.Client) { _ = c.Close() }},
-		{"OnWrite, server stops", true, func(ms *modbus.Server, _ *modbus.Client) { go func() { _ = ms.Stop() }() }},
-		{"OnRead, server stops", false, func(ms *modbus.Server, _ *modbus.Client) { go func() { _ = ms.Stop() }() }},
-		{"OnWrite stops the server itself", true, nil},
+		{"OnWrite, client leaves", true, leave, false, false},
+		{"OnWrite, server stops", true, stop, false, true},
+		{"OnRead, server stops", false, stop, false, true},
+		{"OnWrite, CloseConnection", true, func(ms *modbus.Server, _ *modbus.Client, w *ServerWrite) {
+			if !ms.CloseConnection(w.ConnectionID) {
+				t.Errorf("CloseConnection(%v): no such connection", w.ConnectionID)
+			}
+		}, false, true},
+		{"OnWrite, client leaves, then the server stops", true, leave, true, true},
+		{"OnWrite stops the server itself", true, nil, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			entered := make(chan struct{})
+			entered := make(chan *ServerWrite, 1)
+			cancelled := make(chan struct{})
 			returned := make(chan struct{})
 			var ms atomic.Pointer[modbus.Server]
-			wait := func(ctx context.Context) {
-				close(entered)
+			wait := func(ctx context.Context, w *ServerWrite) {
+				entered <- w
 				if tc.end == nil {
 					// From the decision: the stop cancels the context of
 					// its own connection too.
 					_ = ms.Load().Stop()
 				}
 				<-ctx.Done()
+				close(cancelled)
+				if tc.thenStop {
+					deadline := time.Now().Add(callbackTimeout)
+					for modbus.DecisionEnded(ctx) == nil && time.Now().Before(deadline) {
+						time.Sleep(time.Millisecond)
+					}
+				}
 			}
 			ev := &events{}
 			opts := &ServerOptions{OnEvent: func(e ServerEvent) { ev.add(e); close(returned) }}
 			if tc.write {
-				opts.OnWrite = func(ctx context.Context, _ *ServerWrite) error { wait(ctx); return nil }
+				opts.OnWrite = func(ctx context.Context, w *ServerWrite) error { wait(ctx, w); return nil }
 			} else {
-				opts.OnRead = func(ctx context.Context, _ *ServerRead) error { wait(ctx); return nil }
+				opts.OnRead = func(ctx context.Context, _ *ServerRead) error { wait(ctx, nil); return nil }
 			}
 			srv, rw := twoCtlServer(t, opts)
 			addr, started := startModbus(t, srv)
@@ -399,25 +424,41 @@ func TestServerDecisionEndsWithItsContext(t *testing.T) {
 					_, _ = client.ReadRegisters(context.Background(), 1, rw[0], 1, modbus.HoldingRegister)
 				}
 			}()
-			recv(t, entered, "the decision")
+			w := recv(t, entered, "the decision")
 			if tc.end != nil {
-				tc.end(started, client)
+				tc.end(started, client, w)
+			}
+			if tc.thenStop {
+				recv(t, cancelled, "the client's leaving")
+				go func() { _ = started.Stop() }()
 			}
 			recv(t, returned, "the event")
 			evs := ev.all()
+			m, _ := srv.Model(0)
+			if !tc.ended {
+				if len(evs) != 1 || evs[0].Kind != ServerWriteApplied {
+					t.Fatalf("events %+v, want the write applied", evs)
+				}
+				if m.RawRegisters[3] != 33 {
+					t.Fatalf("Rw is %d, want 33: a client that left ends no decision", m.RawRegisters[3])
+				}
+				return
+			}
 			if len(evs) != 1 || evs[0].Refusal != RefusedDecisionEnded || !errors.Is(evs[0].Err, modbus.ErrServerDeviceFailure) {
 				t.Fatalf("events %+v, want one refusal as ended", evs)
 			}
-			if m, _ := srv.Model(0); m.RawRegisters[3] != 22 {
+			if m.RawRegisters[3] != 22 {
 				t.Fatalf("Rw is %d, want 22: a late allow took effect", m.RawRegisters[3])
 			}
 		})
 	}
 
-	// Called directly, the same: cancelled while OnWrite runs refuses; a
-	// context already done when it is called stands.
-	ctx, cancel := context.WithCancel(context.Background())
-	srv, rw := twoCtlServer(t, &ServerOptions{OnWrite: func(context.Context, *ServerWrite) error { cancel(); return nil }})
+	// Called directly: a context cancelled while OnWrite runs refuses; one
+	// cancelled with go-modbus's cause for a connection that ended stands,
+	// and so does one already done when OnWrite is called.
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cause := error(context.Canceled)
+	srv, rw := twoCtlServer(t, &ServerOptions{OnWrite: func(context.Context, *ServerWrite) error { cancel(cause); return nil }})
 	_, err := srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 1, Addr: rw[0], IsWrite: true, Args: []uint16{33}})
 	if !errors.Is(err, modbus.ErrServerDeviceFailure) {
 		t.Fatalf("cancelled while OnWrite ran: %v, want exception 4", err)
@@ -428,6 +469,96 @@ func TestServerDecisionEndsWithItsContext(t *testing.T) {
 	}
 	if m, _ := srv.Model(0); m.RawRegisters[3] != 34 {
 		t.Fatalf("Rw is %d, want 34", m.RawRegisters[3])
+	}
+	ctx, cancel = context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	cause = fmt.Errorf("%w: %w", modbus.ErrConnectionEnded, io.EOF)
+	_, err = srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 1, Addr: rw[0], IsWrite: true, Args: []uint16{35}})
+	if err != nil {
+		t.Fatalf("the connection ended while OnWrite ran: %v, want the write stored", err)
+	}
+	if m, _ := srv.Model(0); m.RawRegisters[3] != 35 {
+		t.Fatalf("Rw is %d, want 35", m.RawRegisters[3])
+	}
+}
+
+// TestServerFactKeys: the decision inputs and the events of the Server carry
+// go-modbus's ConnectionID and RequestSeq of the request, the keys of
+// go-modbus's own reports of it (here its PDU exchanges), so that a
+// SunSpec-layer fact joins them by key.
+func TestServerFactKeys(t *testing.T) {
+	type key struct {
+		id  modbus.ConnectionID
+		seq uint64
+	}
+	var mu sync.Mutex
+	var reads, writes, evKeys, tapKeys []key
+	srv, rw := twoCtlServer(t, &ServerOptions{
+		OnRead: func(_ context.Context, r *ServerRead) error {
+			mu.Lock()
+			reads = append(reads, key{r.ConnectionID, r.RequestSeq})
+			mu.Unlock()
+			return modbus.ErrIllegalDataAddress
+		},
+		OnWrite: func(_ context.Context, w *ServerWrite) error {
+			mu.Lock()
+			writes = append(writes, key{w.ConnectionID, w.RequestSeq})
+			mu.Unlock()
+			return nil
+		},
+		OnEvent: func(e ServerEvent) {
+			mu.Lock()
+			evKeys = append(evKeys, key{e.ConnectionID, e.RequestSeq})
+			mu.Unlock()
+		},
+	})
+	ms, err := modbus.NewServer(&modbus.ServerConfig{
+		URL: "tcp://127.0.0.1:0", Logger: modbus.NopLogger(),
+		PDUTap: modbus.ServerPDUTapFunc(func(_ context.Context, ex modbus.ServerPDUExchange) {
+			mu.Lock()
+			tapKeys = append(tapKeys, key{ex.ConnectionID, ex.RequestSeq})
+			mu.Unlock()
+		}),
+	}, srv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ms.Stop() })
+	client := dial(t, ms.Addr().String(), callbackTimeout)
+	ctx := testCtx(t)
+	if err := client.WriteRegisters(ctx, 1, rw[0], []uint16{33}); err != nil { // 1: applied
+		t.Fatalf("write: %v", err)
+	}
+	_, _ = client.ReadRegisters(ctx, 1, rw[0], 1, modbus.HoldingRegister) // 2: refused by OnRead
+	_ = client.WriteRegisters(ctx, 1, rw[0]-1, []uint16{1})               // 3: Ro, refused by the Server
+	deadline := time.Now().Add(callbackTimeout)
+	for {
+		mu.Lock()
+		n := len(tapKeys)
+		mu.Unlock()
+		if n == 3 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(tapKeys) != 3 || len(evKeys) != 3 || len(reads) != 1 || len(writes) != 1 {
+		t.Fatalf("exchanges %v, events %v, reads %v, writes %v: want 3, 3, 1, 1", tapKeys, evKeys, reads, writes)
+	}
+	for i, k := range tapKeys {
+		if k.id == 0 || k.seq != uint64(i+1) {
+			t.Errorf("exchange %d: %+v, want a connection and sequence %d", i, k, i+1)
+		}
+		if evKeys[i] != k {
+			t.Errorf("event %d: %+v, want the exchange's %+v", i, evKeys[i], k)
+		}
+	}
+	if writes[0] != tapKeys[0] || reads[0] != tapKeys[1] {
+		t.Errorf("OnWrite %+v, OnRead %+v: want the exchanges' %+v, %+v", writes[0], reads[0], tapKeys[0], tapKeys[1])
 	}
 }
 
