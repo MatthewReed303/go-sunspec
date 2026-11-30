@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/otfabric/go-modbus"
 )
@@ -22,7 +23,10 @@ import (
 // registry as served, reaches the device. Every write that passes
 // WritePoint's own checks is put to Authorize once, as encoded.
 func TestE2EWritePointRefuseAllSweep(t *testing.T) {
-	ctx := testCtx(t)
+	// Thousands of requests: under the race detector and coverage on a CI
+	// runner this takes far longer than testCtx allows.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
 	ids := registryIDs()
 	const perDevice = 40
 	var asked, notWritable int

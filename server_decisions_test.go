@@ -83,7 +83,10 @@ func startModbusMax(t testing.TB, handler modbus.RequestHandler, maxClients uint
 // refused with the decision's error; each decision is asked once per
 // request, each refusal is reported, and the device map does not change.
 func TestE2EServerRefuseAllSweep(t *testing.T) {
-	ctx := testCtx(t)
+	// Thousands of requests: under the race detector and coverage on a CI
+	// runner this takes far longer than testCtx allows.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
 	ids := registryIDs()
 	const perDevice = 40
 	var writes, reads, pointsSeen int
