@@ -16,6 +16,10 @@ Bounds the application code the `Server` waits for or retries: `OnWrite` and `On
 
 - **`Update` gives up after `MaxUpdateAttempts`.** When the model changed while its function ran, `Update` calls the function again, now at most `MaxUpdateAttempts` times in all; then it returns an error matching `ErrContended` and nothing changes. Before, it retried without bound: a function that changes its own model through the `Server` each time made `Update` call it for ever, and clients writing a model continuously could keep an update from committing. `SetPoint` and `SetValues`, which are `Update`, return it too.
 
+### Dependencies
+
+- **go-modbus v1.28.0** (was v1.25.0). Every go-modbus version below v1.28.0 is affected by three published go-modbus advisories, all in a go-modbus server: [GHSA-6g9q-q7c5-h7j7](https://github.com/otfabric/go-modbus/security/advisories/GHSA-6g9q-q7c5-h7j7) (high: a `tcp+tls` server's client slots can be held by connections that never finish the TLS handshake), [GHSA-9552-vg26-g32x](https://github.com/otfabric/go-modbus/security/advisories/GHSA-9552-vg26-g32x) (medium: refusal log lines on the accept loop let a peer stop new admissions) and [GHSA-842x-6v6x-m38p](https://github.com/otfabric/go-modbus/security/advisories/GHSA-842x-6v6x-m38p) (medium: a `tcp+tls` server keeps goroutines of evicted handshakes, without bound). A `Server` serves behind a go-modbus server, so an application that runs one should upgrade. go-modbus v1.26.0 to v1.28.0 change admission and shutdown behaviour in minors (their RELEASE.md "Breaking" sections and docs/upgrading.md): with every slot taken, a source above its share is refused or replaced, `AllowClient` runs on the connection's goroutine, and `Client.Close` returns after `Config.Timeout`. go-sunspec sets none of the affected options itself; an application that configures its go-modbus server reads those notes. Nothing changes in go-sunspec's own API.
+
 ### Documentation
 
 - The `OnWrite` contract in API.md: what happens at capacity and across `Serve` calls. `Serve`, `Update`, ERRORS.md (`ErrContended`), LIMITATIONS.md.
