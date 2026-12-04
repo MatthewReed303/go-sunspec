@@ -233,8 +233,17 @@ write not sent and why (`WriteNotSent`), acknowledged by the device
 (`WriteAcknowledged`, a normal response; what the device did is what
 `WritePoint`'s read-back returns), or failed after it was handed to the client
 (`WriteFailed`: an exception, or a transport error after which it is not known
-whether the device applied it). It runs on the caller's goroutine just before
-`WritePoint` returns; a panic in it is recovered and changes nothing.
+whether the device applied it). Since v0.16.0 it is delivered asynchronously
+and best-effort, as `ServerOptions.OnEvent` is ([Events](#events)):
+`WritePoint` queues the event as it returns and never waits for `OnEvent`; one
+goroutine delivers the events of every `Device` that shares the
+`WriteOptions`, in order; a full queue (`WriteOptions.EventQueueLength`,
+default `DefaultEventQueueLength`) drops and counts (`WriteOptions.EventStats`),
+and the next event is then a `WriteEventsDropped` with the count of each kind.
+`OnEvent` may block, panic, call `runtime.Goexit` or call `WritePoint`: none of
+it changes what `WritePoint` returns, which is the record of the write. Before
+v0.16.0 it ran on the caller's goroutine just before `WritePoint` returned,
+and a `runtime.Goexit` in it ended the caller.
 
 ### Reading several models
 
@@ -597,13 +606,27 @@ carry them too, so a decision can be recorded with its key. Before v0.14.0 an
 event was joined by the client's address and the order of the connection's
 requests. Neither is a metric label.
 
-`OnEvent` is called synchronously on the goroutine that serves the request,
-after the outcome is decided and before go-modbus writes the answer: the next
-request of the connection waits for it, so it must return at once; an
-application that forwards events owns the queue. A panic in it is recovered
-and ignored, and it cannot change the outcome. With none of `OnWrite`,
-`OnRead` and `OnEvent` set, a read allocates its answer and nothing more
-(`TestServerHotPathAllocationBudget`).
+Delivery is asynchronous and best-effort (since v0.16.0):
+
+| Question | Answer |
+|---|---|
+| Which goroutine | One goroutine of the `Server`'s own, which exists only while events are queued: an idle `Server` holds none. The goroutine that serves the request queues the event once the outcome is decided, before go-modbus writes the answer, and goes on: it never waits for `OnEvent` |
+| Do calls overlap | No. One call at a time, in the order the events were queued |
+| How much is queued | `ServerOptions.EventQueueLength` events (`DefaultEventQueueLength`, 256, when zero or negative). There is no synchronous delivery |
+| At capacity | The event is dropped and counted in `Server.EventStats()` (`Dropped`; `DroppedWrites` for `ServerWriteApplied`). The next event `OnEvent` receives is a `ServerEventsDropped` whose `Dropped` gives the count of each kind, in the place of what was dropped: after the events queued before, before the first one queued after; drops after the last event queued are told once the queue is empty |
+| The reserve | A quarter of the queue is kept for `ServerWriteApplied`: refusals, which any client can cause, cannot take it, so a flood of refused requests does not crowd out the report of a stored write. A flood of writes that are stored can overflow it; `DroppedWrites` counts that |
+| May it block | Yes. Requests are served and answered, `Serve` returns within its bound, and events are queued and then dropped. The blocked goroutine is not replaced; after `Serve` returns it is the only one left, and `EventStats().Delivering` reports it |
+| Which `Server` methods may it call | All of them, `HandleHoldingRegisters` included (the event of that request is queued behind it); it may also end `Serve` |
+| A panic or `runtime.Goexit` | A panic is recovered and counted (`Failed`), and delivery goes on. A `runtime.Goexit` ends the delivery goroutine and is counted; a new goroutine, started by the last deferred call of the one that ended, delivers the rest. Neither changes an outcome or an answer |
+| What it gets | A `ServerEvent` of its own: the `Server` keeps no reference to it, and its `Models` and `Points` are built for it alone |
+| What it is for | Monitoring. The system of record of what is stored is the `Server` (`Model`) and `OnWrite`, which sees every write before it is stored |
+
+Before v0.16.0 `OnEvent` ran synchronously on the goroutine that served the
+request, before the answer: a slow `OnEvent` held up the connection's next
+requests, and a `runtime.Goexit` in it ended the connection after the write
+was stored, so its client got no answer and its pipelined requests were
+dropped. With none of `OnWrite`, `OnRead` and `OnEvent` set, a read allocates
+its answer and nothing more (`TestServerHotPathAllocationBudget`).
 
 ### Updates
 

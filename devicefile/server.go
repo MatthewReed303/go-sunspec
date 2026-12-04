@@ -239,12 +239,16 @@ type ServerOptions struct {
 	// sunspec.ServerOptions. Since v0.13.0.
 	OnRead func(ctx context.Context, r *sunspec.ServerRead) error
 	// OnEvent, when not nil, receives the writes the device stored and the
-	// requests it refused; see sunspec.ServerOptions. Since v0.13.0.
+	// requests it refused, asynchronously and best-effort since v0.16.0;
+	// see sunspec.ServerOptions. Since v0.13.0.
 	OnEvent func(sunspec.ServerEvent)
 	// MaxPendingDecisions bounds the OnWrite and OnRead calls that have not
 	// returned, across every Serve; see sunspec.ServerOptions. Since
 	// v0.15.0.
 	MaxPendingDecisions int
+	// EventQueueLength is the length of OnEvent's queue; see
+	// sunspec.ServerOptions. Since v0.16.0.
+	EventQueueLength int
 }
 
 // Server builds the device the file describes, which validates every value
@@ -275,6 +279,7 @@ func (f *File) Server(opts *ServerOptions) (*sunspec.Server, error) {
 		OnEvent:            opts.OnEvent,
 
 		MaxPendingDecisions: opts.MaxPendingDecisions,
+		EventQueueLength:    opts.EventQueueLength,
 	}
 	if f.UnitID != nil {
 		so.UnitID = *f.UnitID

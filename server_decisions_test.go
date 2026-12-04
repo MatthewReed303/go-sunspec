@@ -123,7 +123,8 @@ func TestE2EServerRefuseAllSweep(t *testing.T) {
 				readCalls.Add(1)
 				return modbus.ErrIllegalDataAddress
 			},
-			OnEvent: ev.add,
+			OnEvent:          ev.add,
+			EventQueueLength: 1 << 16, // every event of the sweep, however late the observer runs
 		}, ids[start:end]...)
 		srv := d.srv
 		before := imageOf(srv)
@@ -167,7 +168,10 @@ func TestE2EServerRefuseAllSweep(t *testing.T) {
 		if !slices.Equal(before, imageOf(srv)) {
 			t.Errorf("models %d..%d: the device map changed under refused requests", ids[start], ids[end-1])
 		}
-		for _, e := range ev.all() {
+		if st := srv.EventStats(); st.Dropped != 0 || st.Failed != 0 {
+			t.Fatalf("event stats %+v, want nothing dropped or failed", st)
+		}
+		for _, e := range ev.settled(t, srv) {
 			if e.Refusal != RefusedByDecision || (e.Kind != ServerWriteRefused && e.Kind != ServerReadRefused) {
 				t.Fatalf("event %+v, want a refusal by decision", e)
 			}
@@ -334,7 +338,7 @@ func TestServerDecisionDoesNotReturn(t *testing.T) {
 			if m, _ := srv.Model(0); m.RawRegisters[3] != 22 {
 				t.Fatalf("Rw is %d after the refused request, want 22", m.RawRegisters[3])
 			}
-			evs := ev.all()
+			evs := ev.settled(t, srv)
 			if len(evs) != 1 || evs[0].Refusal != RefusedDecisionFailed || evs[0].Err != nil {
 				t.Fatalf("events %+v, want one refusal as failed", evs)
 			}
@@ -537,9 +541,9 @@ func TestServerFactKeys(t *testing.T) {
 	deadline := time.Now().Add(callbackTimeout)
 	for {
 		mu.Lock()
-		n := len(tapKeys)
+		n, m := len(tapKeys), len(evKeys)
 		mu.Unlock()
-		if n == 3 || time.Now().After(deadline) {
+		if n == 3 && m == 3 || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(time.Millisecond)
@@ -607,7 +611,7 @@ func TestServerEvents(t *testing.T) {
 		{ServerReadRefused, RefusedAddress, modbus.ErrIllegalDataAddress, nil, nil},
 		{ServerReadRefused, RefusedAddress, modbus.ErrIllegalDataAddress, nil, nil},
 	}
-	got := ev.all()
+	got := ev.settled(t, srv)
 	if len(got) != len(want) {
 		t.Fatalf("%d events, want %d: %+v", len(got), len(want), got)
 	}
@@ -645,7 +649,7 @@ func TestServerEventsOfTheServerAlone(t *testing.T) {
 	_, _ = srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 1, Addr: rw[1], IsWrite: true, Args: make([]uint16, 70000)})
 	_, _ = srv.HandleInputRegisters(ctx, &modbus.InputRegistersRequest{UnitID: 1, Addr: rw[1], Quantity: 1})
 	_, _ = srv.HandleInputRegisters(ctx, &modbus.InputRegistersRequest{UnitID: 9, Addr: rw[1], Quantity: 1})
-	got := ev.all()
+	got := ev.settled(t, srv)
 	if len(got) != 5 || got[0].Kind != ServerWriteApplied || got[0].Models[0].Index != 1 || got[0].Points[0].Name != "Rw" ||
 		got[1].Refusal != RefusedAddress || got[2].Refusal != RefusedAddress || got[3].Refusal != RefusedAddress || got[4].Refusal != RefusedUnit {
 		t.Fatalf("events %+v", got)
@@ -659,10 +663,10 @@ func TestServerEventsOfTheServerAlone(t *testing.T) {
 	if _, err := srv2.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 1, Addr: rw2[0], IsWrite: true, Args: []uint16{5}}); !errors.Is(err, modbus.ErrServerDeviceFailure) {
 		t.Fatalf("write the model changed under: %v", err)
 	}
-	if got := ev2.all(); len(got) != 1 || got[0].Refusal != RefusedModelChanged {
+	if got := ev2.settled(t, srv2); len(got) != 1 || got[0].Refusal != RefusedModelChanged {
 		t.Fatalf("events %+v, want one refusal as model changed", got)
 	}
-	for _, s := range []ServerEventKind{0, ServerWriteApplied, ServerWriteRefused, ServerReadRefused} {
+	for _, s := range []ServerEventKind{0, ServerWriteApplied, ServerWriteRefused, ServerReadRefused, ServerEventsDropped} {
 		if s.String() == "" {
 			t.Errorf("kind %d has no name", s)
 		}
@@ -671,40 +675,6 @@ func TestServerEventsOfTheServerAlone(t *testing.T) {
 		if r.String() == "" {
 			t.Errorf("refusal %d has no name", r)
 		}
-	}
-}
-
-// TestServerEventCannotChangeTheOutcome: an OnEvent that panics leaves the
-// write applied and answered; one that calls runtime.Goexit ends its
-// connection, and the Server and the next client go on.
-func TestServerEventCannotChangeTheOutcome(t *testing.T) {
-	var calls atomic.Int64
-	srv, rw := twoCtlServer(t, &ServerOptions{OnEvent: func(ServerEvent) {
-		switch calls.Add(1) {
-		case 1:
-			panic("observer failure")
-		case 2:
-			runtime.Goexit()
-		}
-	}})
-	addr, _ := startModbusMax(t, srv, 1)
-	ctx := testCtx(t)
-	client := dial(t, addr, callbackTimeout)
-	if err := client.WriteRegisters(ctx, 1, rw[0], []uint16{33}); err != nil {
-		t.Fatalf("write with a panicking OnEvent: %v", err)
-	}
-	if err := client.WriteRegisters(ctx, 1, rw[0], []uint16{34}); err == nil {
-		t.Fatal("write with an OnEvent that calls Goexit was answered")
-	}
-	_ = client.Close()
-	var regs []uint16
-	err := asNextClient(t, addr, func(second *modbus.Client) error {
-		var err error
-		regs, err = second.ReadRegisters(ctx, 1, rw[0], 1, modbus.HoldingRegister)
-		return err
-	})
-	if err != nil || regs[0] != 34 {
-		t.Fatalf("second client reads %v, %v; want 34, the write stored before the observer ran", regs, err)
 	}
 }
 

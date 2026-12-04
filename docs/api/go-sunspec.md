@@ -46,6 +46,12 @@ See ERRORS.md for sentinels, typed errors, and relationship to Modbus errors.
 ## Constants
 
 ```go
+const DefaultEventQueueLength = 256
+```
+
+DefaultEventQueueLength is the number of events ServerOptions.OnEvent and WriteOptions.OnEvent queue when their EventQueueLength is zero or negative. Since v0.16.0.
+
+```go
 const MaxUpdateAttempts = 16
 ```
 
@@ -744,6 +750,33 @@ func (e *EncodeError) Unwrap() error
 
 Unwrap returns the cause, which may be nil. A nil \*EncodeError unwraps to nil.
 
+### type EventStats
+
+```go
+type EventStats struct {
+	// Delivered counts the OnEvent calls that returned, those with a gap
+	// event (ServerEventsDropped, WriteEventsDropped) included.
+	Delivered uint64
+	// Dropped counts the events that were not queued because the queue
+	// was full. DroppedWrites counts those of them that report a write:
+	// ServerWriteApplied on a Server; WriteAcknowledged and WriteFailed on
+	// a client. They are in Dropped too.
+	Dropped       uint64
+	DroppedWrites uint64
+	// Failed counts the OnEvent calls that panicked or called
+	// runtime.Goexit.
+	Failed uint64
+	// Queued is the number of events waiting to be delivered.
+	Queued int
+	// Delivering reports whether an OnEvent call is running. An OnEvent
+	// that blocks keeps it true: the events behind it wait in the queue
+	// until it returns, or are dropped once the queue is full.
+	Delivering bool
+}
+```
+
+EventStats counts what the delivery lane of an OnEvent did: the lane of a Server (Server.EventStats) or of a WriteOptions (WriteOptions.EventStats). The counts start at zero and only grow; Queued and Delivering are the state when the stats were taken. They are read without calling OnEvent, and go on when OnEvent blocks. Since v0.16.0.
+
 ### type ModelHeader
 
 ```go
@@ -871,6 +904,8 @@ ProbeAttempt holds one base-address probe during SunSpec detection.
 ```go
 type Server struct {
 
+	// events delivers to onEvent; nil when onEvent is.
+
 	// pending counts the OnWrite and OnRead calls that have not returned;
 	// maxPending bounds it when positive.
 
@@ -925,6 +960,14 @@ func (s *Server) BaseAddress() uint16
 ```
 
 BaseAddress returns the register address of the "SunS" marker.
+
+#### func (Server) EventStats
+
+```go
+func (s *Server) EventStats() EventStats
+```
+
+EventStats returns the counts of the delivery of ServerOptions.OnEvent: the events delivered and dropped, the calls that failed, and what is queued. All zero when OnEvent is nil. Since v0.16.0.
 
 #### func (Server) HandleCoils
 
@@ -1057,6 +1100,18 @@ fn runs on the goroutine that called Update, without the Server's lock held: req
 
 Before v0.11.0 fn ran with the Server locked, once, and must not call the Server's methods.
 
+### type ServerDrops
+
+```go
+type ServerDrops struct {
+	WriteApplied uint64
+	WriteRefused uint64
+	ReadRefused  uint64
+}
+```
+
+ServerDrops counts the events of each kind a Server's OnEvent queue dropped, in a ServerEventsDropped event. Since v0.16.0.
+
 ### type ServerEvent
 
 ```go
@@ -1090,10 +1145,16 @@ type ServerEvent struct {
 	// it covers, decoded as they are once the write is applied, as in
 	// ServerWrite; nil otherwise.
 	Points []DecodedPoint
+	// Dropped counts, for ServerEventsDropped, the events of each kind
+	// that were dropped; zero otherwise, as is every other field of a
+	// ServerEventsDropped event but Kind. Since v0.16.0.
+	Dropped ServerDrops
 }
 ```
 
-ServerEvent is a fact a Server reports to ServerOptions.OnEvent: a client write it stored, or a client read or write it refused. Since v0.13.0.
+ServerEvent is a fact a Server reports to ServerOptions.OnEvent: a client write it stored, or a client read or write it refused; or, with ServerEventsDropped, how many of those its queue dropped. Since v0.13.0.
+
+It belongs to OnEvent: the Server keeps no reference to it, and its slices are built for it alone (since v0.16.0).
 
 It is the model-level counterpart of what go-modbus reports for the same request (ServerConfig.Metrics, Authorizer decisions, PDUTap), and joins them by key: ConnectionID and RequestSeq are those of the go-modbus reports of the same request (since v0.14.0; before, a ServerEvent was joined by the client's address and the order of the connection's requests).
 
@@ -1117,6 +1178,11 @@ const (
 	// ServerReadRefused: a client read was refused; no register was
 	// returned. Refusal says by what.
 	ServerReadRefused
+	// ServerEventsDropped reports no request: OnEvent's queue was full, and
+	// Dropped says how many events of each kind were dropped. It is
+	// delivered in their place, after the events queued before them and
+	// before the first one queued after them. Since v0.16.0.
+	ServerEventsDropped
 )
 ```
 
@@ -1263,14 +1329,36 @@ type ServerOptions struct {
 	// OnEvent, when not nil, receives a ServerEvent for every client write
 	// the Server stored and every client read or write of holding or input
 	// registers it refused, its own refusals and those of OnWrite and OnRead
-	// included. It is called on the goroutine that serves the request, after
-	// the outcome is decided and before go-modbus writes the answer, without
-	// the Server's lock held: the next request of the connection waits for
-	// it, so it must return at once (an application that forwards events
-	// elsewhere owns the queue). A panic in it is recovered and ignored, and
-	// nothing it does changes the outcome. Reads that are served are not
-	// reported: go-modbus reports every request (ServerConfig.Metrics,
-	// PDUTap). Since v0.13.0.
+	// included. Reads that are served are not reported: go-modbus reports
+	// every request (ServerConfig.Metrics, PDUTap). Since v0.13.0.
+	//
+	// Delivery is asynchronous and best-effort (since v0.16.0; before, OnEvent
+	// was called on the goroutine that served the request, before the
+	// answer). The goroutine that serves the request queues the event once
+	// its outcome is decided and goes on: it never waits for OnEvent. One
+	// goroutine of the Server's own calls OnEvent, one call at a time, in
+	// the order the events were queued; it exists only while events are
+	// queued, so an idle Server holds none. The queue holds
+	// EventQueueLength events. An event that finds it full is dropped and
+	// counted (Server.EventStats); the next event OnEvent receives is then a
+	// ServerEventsDropped with the number dropped of each kind. A quarter of
+	// the queue is kept for ServerWriteApplied: refusals, which any client
+	// can cause, cannot take it, so a flood of refused requests does not
+	// crowd out the report of a stored write. A flood of writes that are
+	// stored can, and DroppedWrites counts it.
+	//
+	// OnEvent may block and may call every method of the Server: while it
+	// blocks, requests are served and answered as before, Serve returns
+	// within its bound, and events are queued and then dropped. A panic in
+	// it is recovered and counted, and delivery goes on; a runtime.Goexit
+	// ends the delivery goroutine, is counted, and a new one delivers the
+	// rest. Neither changes an outcome. An OnEvent that never returns keeps
+	// the delivery goroutine, which is not replaced, and it is the one
+	// goroutine left after Serve returns (EventStats.Delivering).
+	//
+	// OnEvent is a monitoring feed, not a system of record: what a Server
+	// stores is what OnWrite allowed and what Server.Model reads, and
+	// OnWrite sees every write before it is stored.
 	OnEvent func(ServerEvent)
 	// MaxPendingDecisions bounds the OnWrite and OnRead calls of the Server
 	// that have not returned, across every go-modbus server it runs behind
@@ -1284,6 +1372,10 @@ type ServerOptions struct {
 	// and it does not survive a new Serve. Server.PendingDecisions reports
 	// the count. Since v0.15.0.
 	MaxPendingDecisions int
+	// EventQueueLength is the number of events OnEvent's queue holds. Zero
+	// or negative selects DefaultEventQueueLength. There is no synchronous
+	// delivery. Since v0.16.0.
+	EventQueueLength int
 }
 ```
 
@@ -1479,6 +1571,18 @@ func (v *Values) Set(name string, value any) *Values
 
 Set stores value for the named point and returns v, so that calls can be chained. It allocates Points when needed.
 
+### type WriteDrops
+
+```go
+type WriteDrops struct {
+	NotSent      uint64
+	Acknowledged uint64
+	Failed       uint64
+}
+```
+
+WriteDrops counts the events of each kind a WriteOptions' OnEvent queue dropped, in a WriteEventsDropped event. Since v0.16.0.
+
 ### type WriteEvent
 
 ```go
@@ -1497,10 +1601,14 @@ type WriteEvent struct {
 	// WritePoint stopped before encoding it.
 	Address   uint16
 	Registers []uint16
+	// Dropped counts, for WriteEventsDropped, the events of each kind that
+	// were dropped; zero otherwise, as is every other field of a
+	// WriteEventsDropped event but Kind. Since v0.16.0.
+	Dropped WriteDrops
 }
 ```
 
-WriteEvent is a fact Device.WritePoint reports to WriteOptions.OnEvent, once per call. Since v0.13.0.
+WriteEvent is a fact Device.WritePoint reports to WriteOptions.OnEvent, once per call, or, with WriteEventsDropped, how many of those its queue dropped. It belongs to OnEvent: WritePoint keeps no reference to it. Since v0.13.0.
 
 ### type WriteEventKind
 
@@ -1526,6 +1634,11 @@ const (
 	// an exception from the device, which refused it, or a transport error
 	// or timeout, after which it is not known whether the device applied it.
 	WriteFailed
+	// WriteEventsDropped reports no write: OnEvent's queue was full, and
+	// Dropped says how many events of each kind were dropped. It is
+	// delivered in their place, after the events queued before them and
+	// before the first one queued after them. Since v0.16.0.
+	WriteEventsDropped
 )
 ```
 
@@ -1560,11 +1673,41 @@ type WriteOptions struct {
 	// OnEvent, when not nil, receives one WriteEvent for every WritePoint
 	// call on a Device with a client: whether the write was not sent and
 	// why, acknowledged by the device, or failed after it may have been
-	// sent. It is called on the goroutine that called WritePoint, just
-	// before WritePoint returns; a panic in it is recovered and ignored,
-	// and nothing it does changes WritePoint's result.
+	// sent.
+	//
+	// Delivery is asynchronous and best-effort (since v0.16.0; before,
+	// OnEvent was called on the goroutine that called WritePoint, before it
+	// returned). WritePoint queues the event as it returns and never waits
+	// for OnEvent. One goroutine calls OnEvent, one call at a time, in the
+	// order the events were queued, for every Device that shares this
+	// WriteOptions; it exists only while events are queued. The queue holds
+	// EventQueueLength events; an event that finds it full is dropped and
+	// counted (EventStats), and the next event OnEvent receives is then a
+	// WriteEventsDropped with the number dropped of each kind. OnEvent may
+	// block and may call WritePoint and every other method. A panic in it
+	// is recovered and counted; a runtime.Goexit ends the delivery
+	// goroutine, is counted, and a new one delivers the rest. Neither
+	// changes WritePoint's result, which is the record of what happened to
+	// the write. An OnEvent that never returns keeps the delivery
+	// goroutine, which is not replaced.
 	OnEvent func(WriteEvent)
+	// EventQueueLength is the number of events OnEvent's queue holds. Zero
+	// or negative selects DefaultEventQueueLength. There is no synchronous
+	// delivery. Since v0.16.0.
+	EventQueueLength int
+
+	// events delivers to OnEvent; set at the first event (eventsMu). A
+	// copy of a WriteOptions made after that shares it.
+
 }
 ```
 
 WriteOptions configures Device.WritePoint, the one method that writes: who decides what it sends, and who is told what happened. Since v0.13.0.
+
+#### func (WriteOptions) EventStats
+
+```go
+func (o *WriteOptions) EventStats() EventStats
+```
+
+EventStats returns the counts of the delivery of OnEvent for this WriteOptions: the events delivered and dropped, the calls that failed, and what is queued. All zero before the first event. Since v0.16.0.

@@ -146,7 +146,7 @@ A `Server` reports problems to Modbus clients as exceptions, not as Go errors:
 | `ServerOptions.OnWrite` or `OnRead` panics, behind a go-modbus server | 4, server device failure (go-modbus recovers it and logs it); nothing changes |
 | `ServerOptions.OnWrite` or `OnRead` calls `runtime.Goexit`, behind a go-modbus server | No answer: go-modbus v1.24.0 closes the connection and frees its slot; nothing changes |
 
-Each of these refusals, and each write stored, is reported to `ServerOptions.OnEvent` with a `ServerRefusal` that says which row it is (since v0.13.0).
+Each of these refusals, and each write stored, is reported to `ServerOptions.OnEvent` with a `ServerRefusal` that says which row it is (since v0.13.0), best-effort: a full queue drops the report and counts it (since v0.16.0, [API.md](API.md#events)).
 
 ## Device files
 

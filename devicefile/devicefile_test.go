@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/otfabric/go-modbus"
 	"github.com/otfabric/go-sunspec"
@@ -182,21 +183,45 @@ func TestServerOptions(t *testing.T) {
 	// The read decision and the events are passed on as well: every callback
 	// of sunspec.ServerOptions has a field here.
 	var reads []*sunspec.ServerRead
-	var events []sunspec.ServerEvent
+	events := make(chan sunspec.ServerEvent, 1)
 	srv = mustServer(t, exampleDevice, &ServerOptions{
 		OnRead: func(_ context.Context, r *sunspec.ServerRead) error {
 			reads = append(reads, r)
 			return modbus.ErrIllegalDataAddress
 		},
-		OnEvent: func(e sunspec.ServerEvent) { events = append(events, e) },
+		OnEvent:          func(e sunspec.ServerEvent) { events <- e },
+		EventQueueLength: 1,
 	})
 	common := srv.Models()[0].StartAddress
 	if _, err := srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 3, Addr: common, Quantity: 4}); !errors.Is(err, modbus.ErrIllegalDataAddress) {
 		t.Errorf("read refused by OnRead: %v", err)
 	}
-	if len(reads) != 1 || len(reads[0].Models) != 1 || reads[0].Models[0].ID != 1 ||
-		len(events) != 1 || events[0].Refusal != sunspec.RefusedByDecision {
-		t.Errorf("reads %+v, events %+v", reads, events)
+	if len(reads) != 1 || len(reads[0].Models) != 1 || reads[0].Models[0].ID != 1 {
+		t.Errorf("reads %+v", reads)
+	}
+	select {
+	case e := <-events:
+		if e.Refusal != sunspec.RefusedByDecision {
+			t.Errorf("event %+v, want a refusal by decision", e)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("no event within 10s")
+	}
+	// EventQueueLength is passed on: with one place and the observer
+	// blocked, at most two of four events are taken (one in the call, one
+	// queued) and the others are dropped.
+	release := make(chan struct{})
+	srv = mustServer(t, exampleDevice, &ServerOptions{
+		OnEvent:          func(sunspec.ServerEvent) { <-release },
+		EventQueueLength: 1,
+	})
+	for range 4 {
+		_, _ = srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 9, Addr: common, Quantity: 4})
+	}
+	st := srv.EventStats()
+	close(release)
+	if st.Dropped < 2 {
+		t.Errorf("stats %+v with a queue of one and a blocked observer, want at least 2 dropped", st)
 	}
 	ty, own := reflect.TypeFor[sunspec.ServerOptions](), reflect.TypeFor[ServerOptions]()
 	for i := range ty.NumField() {
