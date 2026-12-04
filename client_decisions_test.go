@@ -49,8 +49,9 @@ func TestE2EWritePointRefuseAllSweep(t *testing.T) {
 			last = w
 			return errors.New("this component writes nothing")
 		}
-		var evs []WriteEvent
-		wo(dev).OnEvent = func(e WriteEvent) { evs = append(evs, e) }
+		evs := &sink[WriteEvent]{}
+		wo(dev).OnEvent = evs.add
+		wo(dev).EventQueueLength = 1 << 16
 		for _, inst := range dev.Discovery.Models {
 			dm, err := dev.ReadModel(ctx, inst)
 			if err != nil {
@@ -76,7 +77,8 @@ func TestE2EWritePointRefuseAllSweep(t *testing.T) {
 					last.Address != inst.Header.StartAddress+uint16(pm.Offset) || !slices.Equal(last.Registers, regs) || last.Current == nil {
 					t.Fatalf("model %d point %s: PointWrite %+v", inst.Header.ID, pm.Name, last)
 				}
-				if e := evs[len(evs)-1]; e.Kind != WriteNotSent || !errors.Is(e.Err, ErrWriteRefused) || e.Point != pm.Name {
+				got := settledWrites(t, wo(dev), evs)
+				if e := got[len(got)-1]; e.Kind != WriteNotSent || !errors.Is(e.Err, ErrWriteRefused) || e.Point != pm.Name {
 					t.Fatalf("event %+v, want not sent, refused", e)
 				}
 			}
@@ -120,8 +122,8 @@ func TestWritePointAuthorizeDoesNotReturn(t *testing.T) {
 	dev, srv, writes := countingCtl(t)
 	ctx := testCtx(t)
 	ctl := dev.Discovery.Models[0]
-	var evs []WriteEvent
-	wo(dev).OnEvent = func(e WriteEvent) { evs = append(evs, e) }
+	sk := &sink[WriteEvent]{}
+	wo(dev).OnEvent = sk.add
 
 	wo(dev).Authorize = func(context.Context, *PointWrite) error { panic("decision failure") }
 	if _, err := dev.WritePoint(ctx, ctl, "Rw", 33); !errors.Is(err, ErrWriteRefused) {
@@ -140,6 +142,7 @@ func TestWritePointAuthorizeDoesNotReturn(t *testing.T) {
 	if writes.Load() != 0 || servedPoint(t, srv, 0, "Rw") != uint16(22) {
 		t.Fatalf("%d writes reached the device", writes.Load())
 	}
+	evs := settledWrites(t, wo(dev), sk)
 	if len(evs) != 2 || evs[0].Kind != WriteNotSent || !errors.Is(evs[0].Err, ErrWriteRefused) ||
 		evs[1].Kind != WriteNotSent || !errors.Is(evs[1].Err, ErrWriteRefused) {
 		t.Fatalf("events %+v, want two refusals", evs)
@@ -182,8 +185,8 @@ func TestWritePointEvents(t *testing.T) {
 	}}), modbus.Config{})
 	ctx := testCtx(t)
 	ctl := dev.Discovery.Models[0]
-	var evs []WriteEvent
-	wo(dev).OnEvent = func(e WriteEvent) { evs = append(evs, e); panic("observer failure") }
+	sk := &sink[WriteEvent]{}
+	wo(dev).OnEvent = func(e WriteEvent) { sk.add(e); panic("observer failure") }
 
 	if p, err := dev.WritePoint(ctx, ctl, "Rw", 33); err != nil || p.RawValue != uint16(33) {
 		t.Fatalf("acknowledged write: %v, %v", p, err)
@@ -207,6 +210,7 @@ func TestWritePointEvents(t *testing.T) {
 		{WriteNotSent, ErrPointNotWritable, nil},
 		{WriteNotSent, ErrPointNotFound, nil},
 	}
+	evs := settledWrites(t, wo(dev), sk)
 	if len(evs) != len(want) {
 		t.Fatalf("%d events, want %d: %+v", len(evs), len(want), evs)
 	}
@@ -224,15 +228,18 @@ func TestWritePointEvents(t *testing.T) {
 	// A client that may only read: the function code is refused before
 	// anything is sent, and so reported.
 	ro, _ := writeTarget(t, ctlServer(t, nil), modbus.Config{AllowedFunctionCodes: ReadFunctionCodes()})
-	var roEvs []WriteEvent
-	wo(ro).OnEvent = func(e WriteEvent) { roEvs = append(roEvs, e) }
+	roSink := &sink[WriteEvent]{}
+	wo(ro).OnEvent = roSink.add
 	if _, err := ro.WritePoint(ctx, ro.Discovery.Models[0], "Rw", 1); !errors.Is(err, modbus.ErrFunctionCodeNotAllowed) {
 		t.Fatalf("read-only client: %v", err)
 	}
-	if len(roEvs) != 1 || roEvs[0].Kind != WriteNotSent || !errors.Is(roEvs[0].Err, modbus.ErrFunctionCodeNotAllowed) {
-		t.Fatalf("read-only client events %+v", roEvs)
+	if roEvs := settledWrites(t, wo(ro), roSink); len(roEvs) != 1 || roEvs[0].Kind != WriteNotSent || !errors.Is(roEvs[0].Err, modbus.ErrFunctionCodeNotAllowed) {
+		t.Fatalf("read-only client events %+v", roSink.all())
 	}
-	for _, k := range []WriteEventKind{0, WriteNotSent, WriteAcknowledged, WriteFailed} {
+	if st := wo(dev).EventStats(); st.Delivered != 0 || st.Failed != 4 || st.Dropped != 0 {
+		t.Errorf("stats %+v, want 4 failed calls (the observer panics)", st)
+	}
+	for _, k := range []WriteEventKind{0, WriteNotSent, WriteAcknowledged, WriteFailed, WriteEventsDropped} {
 		if k.String() == "" {
 			t.Errorf("kind %d has no name", k)
 		}

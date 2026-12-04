@@ -30,5 +30,5 @@ CI runs on Linux only (`ubuntu-latest`): amd64 on every pull request, and the te
 | Function codes 22, 23; coils and discrete inputs | — | — | n/a |
 | Device files (`devicefile`) | n/a | ✅ | fuzz |
 | Decision points by model and point | ✅ `Device.WriteOptions.Authorize` (writes; reads change nothing) | ✅ `ServerOptions.OnWrite`, `OnRead` | ✅ refuse-all sweeps |
-| Security-relevant facts as typed values | ✅ `Device.WriteOptions.OnEvent`, `DiscoveryResult.Anomalies` | ✅ `ServerOptions.OnEvent`, keyed by go-modbus's `ConnectionID` and `RequestSeq` (since v0.14.0) | ✅ |
+| Security-relevant facts as typed values | ✅ `Device.WriteOptions.OnEvent`, `DiscoveryResult.Anomalies` | ✅ `ServerOptions.OnEvent`, keyed by go-modbus's `ConnectionID` and `RequestSeq` (since v0.14.0); delivered asynchronously from a bounded queue, drops counted (since v0.16.0) | ✅ |
 | Polling, subscription, caching | — | — | n/a |

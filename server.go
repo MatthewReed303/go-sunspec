@@ -133,14 +133,36 @@ type ServerOptions struct {
 	// OnEvent, when not nil, receives a ServerEvent for every client write
 	// the Server stored and every client read or write of holding or input
 	// registers it refused, its own refusals and those of OnWrite and OnRead
-	// included. It is called on the goroutine that serves the request, after
-	// the outcome is decided and before go-modbus writes the answer, without
-	// the Server's lock held: the next request of the connection waits for
-	// it, so it must return at once (an application that forwards events
-	// elsewhere owns the queue). A panic in it is recovered and ignored, and
-	// nothing it does changes the outcome. Reads that are served are not
-	// reported: go-modbus reports every request (ServerConfig.Metrics,
-	// PDUTap). Since v0.13.0.
+	// included. Reads that are served are not reported: go-modbus reports
+	// every request (ServerConfig.Metrics, PDUTap). Since v0.13.0.
+	//
+	// Delivery is asynchronous and best-effort (since v0.16.0; before, OnEvent
+	// was called on the goroutine that served the request, before the
+	// answer). The goroutine that serves the request queues the event once
+	// its outcome is decided and goes on: it never waits for OnEvent. One
+	// goroutine of the Server's own calls OnEvent, one call at a time, in
+	// the order the events were queued; it exists only while events are
+	// queued, so an idle Server holds none. The queue holds
+	// EventQueueLength events. An event that finds it full is dropped and
+	// counted (Server.EventStats); the next event OnEvent receives is then a
+	// ServerEventsDropped with the number dropped of each kind. A quarter of
+	// the queue is kept for ServerWriteApplied: refusals, which any client
+	// can cause, cannot take it, so a flood of refused requests does not
+	// crowd out the report of a stored write. A flood of writes that are
+	// stored can, and DroppedWrites counts it.
+	//
+	// OnEvent may block and may call every method of the Server: while it
+	// blocks, requests are served and answered as before, Serve returns
+	// within its bound, and events are queued and then dropped. A panic in
+	// it is recovered and counted, and delivery goes on; a runtime.Goexit
+	// ends the delivery goroutine, is counted, and a new one delivers the
+	// rest. Neither changes an outcome. An OnEvent that never returns keeps
+	// the delivery goroutine, which is not replaced, and it is the one
+	// goroutine left after Serve returns (EventStats.Delivering).
+	//
+	// OnEvent is a monitoring feed, not a system of record: what a Server
+	// stores is what OnWrite allowed and what Server.Model reads, and
+	// OnWrite sees every write before it is stored.
 	OnEvent func(ServerEvent)
 	// MaxPendingDecisions bounds the OnWrite and OnRead calls of the Server
 	// that have not returned, across every go-modbus server it runs behind
@@ -154,6 +176,10 @@ type ServerOptions struct {
 	// and it does not survive a new Serve. Server.PendingDecisions reports
 	// the count. Since v0.15.0.
 	MaxPendingDecisions int
+	// EventQueueLength is the number of events OnEvent's queue holds. Zero
+	// or negative selects DefaultEventQueueLength. There is no synchronous
+	// delivery. Since v0.16.0.
+	EventQueueLength int
 }
 
 // ServerWrite describes a client write to a served device, as passed to
@@ -264,6 +290,8 @@ type Server struct {
 	onWrite func(ctx context.Context, w *ServerWrite) error
 	onRead  func(ctx context.Context, r *ServerRead) error
 	onEvent func(ServerEvent)
+	// events delivers to onEvent; nil when onEvent is.
+	events *eventLane[ServerEvent]
 
 	// pending counts the OnWrite and OnRead calls that have not returned;
 	// maxPending bounds it when positive.
@@ -321,6 +349,13 @@ func NewServer(opts *ServerOptions, models ...ServerModel) (*Server, error) {
 		s.onEvent = opts.OnEvent
 		if opts.MaxPendingDecisions > 0 {
 			s.maxPending = int64(opts.MaxPendingDecisions)
+		}
+		if s.onEvent != nil {
+			n := opts.EventQueueLength
+			if n <= 0 {
+				n = DefaultEventQueueLength
+			}
+			s.events = newEventLane(n, n/4, serverDropsEvent)
 		}
 	}
 	if s.regType != modbus.HoldingRegister && s.regType != modbus.InputRegister {

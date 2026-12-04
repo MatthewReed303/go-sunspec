@@ -1,5 +1,63 @@
 # go-sunspec Releases
 
+## v0.16.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.15.0
+
+`ServerOptions.OnEvent` and `WriteOptions.OnEvent` are delivered asynchronously, from a bounded queue the library owns, so an observer that blocks, panics or calls `runtime.Goexit` no longer holds up or changes a request, its answer or `WritePoint`. The exported API changes are additions, but what `OnEvent` guarantees changes: see Breaking.
+
+### Breaking
+
+- **`OnEvent` is asynchronous and best-effort, on the server and the client.** Before, `ServerOptions.OnEvent` ran on the goroutine that served the request, before go-modbus wrote the answer, and `WriteOptions.OnEvent` on the goroutine that called `WritePoint`, before it returned. A slow `OnEvent` held up the connection's next requests. A `runtime.Goexit` in it ended the connection after the write was stored, so its client got no answer and the requests pipelined behind it were dropped; on the client it ended the caller, and `WritePoint` never returned. Now:
+  - **Queue and delivery.** The request, or `WritePoint`, queues the event and goes on. One goroutine of the library's own calls `OnEvent`, one event at a time, in the order the events were queued. That goroutine exists only while events are queued.
+  - **Queue length.** The queue holds `EventQueueLength` events (`DefaultEventQueueLength`, 256, when zero or negative). There is no synchronous mode.
+  - **Drops.** An event that finds the queue full is dropped and counted. The next event `OnEvent` receives is then a gap event (`ServerEventsDropped`, `WriteEventsDropped`) with the number dropped of each kind, in their place. A `switch` on the kind needs a case for it.
+  - **Reserve.** A quarter of a `Server`'s queue is kept for `ServerWriteApplied`, so a client that floods the `Server` with refused requests cannot crowd out the report of a stored write. A flood of stored writes can overflow it; `EventStats().DroppedWrites` counts that.
+  - **Failures.** A panic in `OnEvent` is recovered and counted, as before. A `runtime.Goexit` is counted, and a new goroutine delivers the rest. An `OnEvent` that blocks holds the delivery goroutine only, which is not replaced.
+  - **Shutdown.** `Serve` returns within its bound whatever `OnEvent` does. A blocked `OnEvent` is then the one goroutine left, reported by `EventStats().Delivering`.
+  - **Who sees the event first.** An observer that read `Server.Model` from `OnEvent` to see the stored write still sees it, but other requests may already have run by then. A test that checked its events right after the request now waits for them.
+- **Migration.** Events stay events; what an application must not lose it records where the outcome is decided:
+
+  ```go
+  // Before: a synchronous audit sink, relied on to see every stored write.
+  opts := &sunspec.ServerOptions{OnEvent: func(e sunspec.ServerEvent) { audit.Record(e) }}
+
+  // Now: OnWrite sees every write synchronously, before it is stored, and
+  // can refuse it when the record cannot be written. OnEvent is monitoring.
+  opts := &sunspec.ServerOptions{
+      OnWrite: func(ctx context.Context, w *sunspec.ServerWrite) error {
+          return audit.RecordWrite(ctx, w) // an error refuses the write
+      },
+      OnEvent: func(e sunspec.ServerEvent) {
+          if e.Kind == sunspec.ServerEventsDropped {
+              metrics.Add("sunspec_events_dropped", e.Dropped.WriteApplied+e.Dropped.WriteRefused+e.Dropped.ReadRefused)
+              return
+          }
+          monitor.Observe(e)
+      },
+      EventQueueLength: 4096, // sized to the bursts the observer must absorb
+  }
+  // Losses can be read at any time, without OnEvent:
+  st := srv.EventStats() // Delivered, Dropped, DroppedWrites, Failed, Queued, Delivering
+  ```
+
+  On the client, `WritePoint`'s result is the record of the write; `WriteOptions.OnEvent` and `WriteOptions.EventStats()` are for monitoring. A test that collected events in a slice from `OnEvent` and checked them after the call now synchronises: a channel, or a lock and a wait.
+
+### Added
+
+- `EventStats`, `Server.EventStats` and `WriteOptions.EventStats`. Each reports the events delivered, dropped (`Dropped`, `DroppedWrites`), the `OnEvent` calls that failed (a panic or `runtime.Goexit`), what is queued, and whether a call is running. They are read without `OnEvent`.
+- `ServerOptions.EventQueueLength`, `WriteOptions.EventQueueLength`, `DefaultEventQueueLength` (256), and `devicefile.ServerOptions.EventQueueLength`, passed on.
+- `ServerEventsDropped` with `ServerEvent.Dropped` (`ServerDrops`), and `WriteEventsDropped` with `WriteEvent.Dropped` (`WriteDrops`): the gap event.
+
+### Documentation
+
+- **API.md, Events.** The delivery contract: goroutine, order, queue length, overflow, the reserve, blocking, reentrancy, failures, ownership.
+- **OBSERVABILITY.md, Delivery.** What the queue guarantees, that peers can flood it, and that `OnEvent` is not the system of record (`OnWrite` is). The same in SECURITY.md and LIMITATIONS.md. ARCHITECTURE.md: the one goroutine the `Server` starts.
+- **TESTING.md.** C8 closed (SUNS-2 of the policy 1.8 review); C1, C2, C3, C4, C5, C6, C10, C11 and C12 extended to `OnEvent`; L12 now applies. Every new C8, C1 and C11 test fails on v0.15.0.
+
+---
+
 ## v0.15.0
 
 **Date:** 2026-12-04

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/otfabric/go-modbus"
 )
@@ -33,10 +34,58 @@ type WriteOptions struct {
 	// OnEvent, when not nil, receives one WriteEvent for every WritePoint
 	// call on a Device with a client: whether the write was not sent and
 	// why, acknowledged by the device, or failed after it may have been
-	// sent. It is called on the goroutine that called WritePoint, just
-	// before WritePoint returns; a panic in it is recovered and ignored,
-	// and nothing it does changes WritePoint's result.
+	// sent.
+	//
+	// Delivery is asynchronous and best-effort (since v0.16.0; before,
+	// OnEvent was called on the goroutine that called WritePoint, before it
+	// returned). WritePoint queues the event as it returns and never waits
+	// for OnEvent. One goroutine calls OnEvent, one call at a time, in the
+	// order the events were queued, for every Device that shares this
+	// WriteOptions; it exists only while events are queued. The queue holds
+	// EventQueueLength events; an event that finds it full is dropped and
+	// counted (EventStats), and the next event OnEvent receives is then a
+	// WriteEventsDropped with the number dropped of each kind. OnEvent may
+	// block and may call WritePoint and every other method. A panic in it
+	// is recovered and counted; a runtime.Goexit ends the delivery
+	// goroutine, is counted, and a new one delivers the rest. Neither
+	// changes WritePoint's result, which is the record of what happened to
+	// the write. An OnEvent that never returns keeps the delivery
+	// goroutine, which is not replaced.
 	OnEvent func(WriteEvent)
+	// EventQueueLength is the number of events OnEvent's queue holds. Zero
+	// or negative selects DefaultEventQueueLength. There is no synchronous
+	// delivery. Since v0.16.0.
+	EventQueueLength int
+
+	// events delivers to OnEvent; set at the first event (eventsMu). A
+	// copy of a WriteOptions made after that shares it.
+	events *eventLane[WriteEvent]
+}
+
+// eventsMu guards WriteOptions.events while it is set.
+var eventsMu sync.Mutex
+
+// lane returns o's delivery lane, which it creates at the first call.
+func (o *WriteOptions) lane() *eventLane[WriteEvent] {
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	if o.events == nil {
+		o.events = newEventLane(o.EventQueueLength, 0, writeDropsEvent)
+	}
+	return o.events
+}
+
+// EventStats returns the counts of the delivery of OnEvent for this
+// WriteOptions: the events delivered and dropped, the calls that failed,
+// and what is queued. All zero before the first event. Since v0.16.0.
+func (o *WriteOptions) EventStats() EventStats {
+	eventsMu.Lock()
+	l := o.events
+	eventsMu.Unlock()
+	if l == nil {
+		return EventStats{}
+	}
+	return l.snapshot()
 }
 
 // PointWrite describes a write Device.WritePoint is about to send, as passed
@@ -81,7 +130,28 @@ const (
 	// an exception from the device, which refused it, or a transport error
 	// or timeout, after which it is not known whether the device applied it.
 	WriteFailed
+	// WriteEventsDropped reports no write: OnEvent's queue was full, and
+	// Dropped says how many events of each kind were dropped. It is
+	// delivered in their place, after the events queued before them and
+	// before the first one queued after them. Since v0.16.0.
+	WriteEventsDropped
 )
+
+// WriteDrops counts the events of each kind a WriteOptions' OnEvent queue
+// dropped, in a WriteEventsDropped event. Since v0.16.0.
+type WriteDrops struct {
+	NotSent      uint64
+	Acknowledged uint64
+	Failed       uint64
+}
+
+// writeDropsEvent is the WriteEventsDropped event of g, counts by kind
+// index (WriteEventKind - 1).
+func writeDropsEvent(g gapCounts) WriteEvent {
+	return WriteEvent{Kind: WriteEventsDropped, Dropped: WriteDrops{
+		NotSent: g[WriteNotSent-1], Acknowledged: g[WriteAcknowledged-1], Failed: g[WriteFailed-1],
+	}}
+}
 
 // String returns the name of the kind.
 func (k WriteEventKind) String() string {
@@ -92,13 +162,17 @@ func (k WriteEventKind) String() string {
 		return "acknowledged"
 	case WriteFailed:
 		return "failed"
+	case WriteEventsDropped:
+		return "events dropped"
 	default:
 		return "unknown"
 	}
 }
 
 // WriteEvent is a fact Device.WritePoint reports to WriteOptions.OnEvent,
-// once per call. Since v0.13.0.
+// once per call, or, with WriteEventsDropped, how many of those its queue
+// dropped. It belongs to OnEvent: WritePoint keeps no reference to it.
+// Since v0.13.0.
 type WriteEvent struct {
 	Kind WriteEventKind
 	// Err is why the write was not sent or failed; nil for
@@ -114,6 +188,10 @@ type WriteEvent struct {
 	// WritePoint stopped before encoding it.
 	Address   uint16
 	Registers []uint16
+	// Dropped counts, for WriteEventsDropped, the events of each kind that
+	// were dropped; zero otherwise, as is every other field of a
+	// WriteEventsDropped event but Kind. Since v0.16.0.
+	Dropped WriteDrops
 }
 
 // DiscoveryAnomalyKind says what a DiscoveryAnomaly reports. Since v0.13.0.
@@ -176,10 +254,10 @@ func (o *WriteOptions) authorize(ctx context.Context, w *PointWrite) (err error)
 	return nil
 }
 
-// emit calls o.OnEvent. A panic in it is recovered and ignored.
+// emit queues ev for o.OnEvent; see eventLane.
 func (o *WriteOptions) emit(ev *WriteEvent) {
-	defer func() { _ = recover() }()
-	o.OnEvent(*ev)
+	sent := ev.Kind == WriteAcknowledged || ev.Kind == WriteFailed
+	o.lane().enqueue(o.OnEvent, *ev, int(ev.Kind)-1, true, sent)
 }
 
 // sendWrite asks WriteOptions.Authorize, when set, and sends the write,

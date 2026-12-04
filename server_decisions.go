@@ -68,7 +68,20 @@ const (
 	// ServerReadRefused: a client read was refused; no register was
 	// returned. Refusal says by what.
 	ServerReadRefused
+	// ServerEventsDropped reports no request: OnEvent's queue was full, and
+	// Dropped says how many events of each kind were dropped. It is
+	// delivered in their place, after the events queued before them and
+	// before the first one queued after them. Since v0.16.0.
+	ServerEventsDropped
 )
+
+// ServerDrops counts the events of each kind a Server's OnEvent queue
+// dropped, in a ServerEventsDropped event. Since v0.16.0.
+type ServerDrops struct {
+	WriteApplied uint64
+	WriteRefused uint64
+	ReadRefused  uint64
+}
 
 // String returns the name of the kind.
 func (k ServerEventKind) String() string {
@@ -79,6 +92,8 @@ func (k ServerEventKind) String() string {
 		return "write refused"
 	case ServerReadRefused:
 		return "read refused"
+	case ServerEventsDropped:
+		return "events dropped"
 	default:
 		return "unknown"
 	}
@@ -146,7 +161,11 @@ func (r ServerRefusal) String() string {
 }
 
 // ServerEvent is a fact a Server reports to ServerOptions.OnEvent: a client
-// write it stored, or a client read or write it refused. Since v0.13.0.
+// write it stored, or a client read or write it refused; or, with
+// ServerEventsDropped, how many of those its queue dropped. Since v0.13.0.
+//
+// It belongs to OnEvent: the Server keeps no reference to it, and its
+// slices are built for it alone (since v0.16.0).
 //
 // It is the model-level counterpart of what go-modbus reports for the same
 // request (ServerConfig.Metrics, Authorizer decisions, PDUTap), and joins
@@ -184,6 +203,18 @@ type ServerEvent struct {
 	// it covers, decoded as they are once the write is applied, as in
 	// ServerWrite; nil otherwise.
 	Points []DecodedPoint
+	// Dropped counts, for ServerEventsDropped, the events of each kind
+	// that were dropped; zero otherwise, as is every other field of a
+	// ServerEventsDropped event but Kind. Since v0.16.0.
+	Dropped ServerDrops
+}
+
+// serverDropsEvent is the ServerEventsDropped event of g, counts by kind
+// index (ServerEventKind - 1).
+func serverDropsEvent(g gapCounts) ServerEvent {
+	return ServerEvent{Kind: ServerEventsDropped, Dropped: ServerDrops{
+		WriteApplied: g[ServerWriteApplied-1], WriteRefused: g[ServerWriteRefused-1], ReadRefused: g[ServerReadRefused-1],
+	}}
 }
 
 // access describes the request being served, for decisions and events.
@@ -229,8 +260,8 @@ func (s *Server) refuse(a *access, why ServerRefusal, err error, points []Decode
 	return err
 }
 
-// emit calls OnEvent. A panic in it is recovered and ignored: an observation
-// cannot change what the Server does.
+// emit queues an event for OnEvent; see eventLane. Nothing OnEvent does
+// changes what the Server does or delays it.
 func (s *Server) emit(a *access, kind ServerEventKind, why ServerRefusal, err error, points []DecodedPoint) {
 	ev := ServerEvent{
 		Kind: kind, Refusal: why, Err: err,
@@ -242,8 +273,18 @@ func (s *Server) emit(a *access, kind ServerEventKind, why ServerRefusal, err er
 	if a.inMap {
 		ev.Models = s.modelsIn(a.lo, a.hi)
 	}
-	defer func() { _ = recover() }()
-	s.onEvent(ev)
+	write := kind == ServerWriteApplied
+	s.events.enqueue(s.onEvent, ev, int(kind)-1, write, write)
+}
+
+// EventStats returns the counts of the delivery of ServerOptions.OnEvent:
+// the events delivered and dropped, the calls that failed, and what is
+// queued. All zero when OnEvent is nil. Since v0.16.0.
+func (s *Server) EventStats() EventStats {
+	if s.events == nil {
+		return EventStats{}
+	}
+	return s.events.snapshot()
 }
 
 // decide asks a decision point, fn, and returns nil when it allowed in time.
