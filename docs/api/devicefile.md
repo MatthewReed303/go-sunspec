@@ -382,6 +382,10 @@ type ServerOptions struct {
 	// OnEvent, when not nil, receives the writes the device stored and the
 	// requests it refused; see sunspec.ServerOptions. Since v0.13.0.
 	OnEvent func(sunspec.ServerEvent)
+	// MaxPendingDecisions bounds the OnWrite and OnRead calls that have not
+	// returned, across every Serve; see sunspec.ServerOptions. Since
+	// v0.15.0.
+	MaxPendingDecisions int
 }
 ```
 

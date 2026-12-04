@@ -44,6 +44,13 @@ var (
 	// would change the length of a model that is being served.
 	ErrModelLayout = errors.New("sunspec: invalid model layout")
 
+	// ErrContended is returned by Server.Update, and so by SetPoint and
+	// SetValues, when the model changed while the update's function ran,
+	// MaxUpdateAttempts times in a row: nothing changed. Retry later, or
+	// make the function not change the model through the Server.
+	// Since v0.15.0.
+	ErrContended = errors.New("sunspec: model kept changing during the update")
+
 	// ErrPartialRead indicates some registers could not be read while splitting
 	// a multi-chunk Modbus read. The underlying Modbus error is wrapped.
 	ErrPartialRead = errors.New("sunspec: partial read")

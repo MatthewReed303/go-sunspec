@@ -117,6 +117,10 @@ const (
 	// write, an update), so the write OnWrite allowed is not the one that
 	// would be stored. Exception 4.
 	RefusedModelChanged
+	// RefusedBusy: ServerOptions.MaxPendingDecisions OnWrite and OnRead
+	// calls were running, so the request was refused without asking.
+	// Exception 6 (modbus.ErrServerDeviceBusy). Since v0.15.0.
+	RefusedBusy
 )
 
 // String returns the name of the refusal.
@@ -134,6 +138,8 @@ func (r ServerRefusal) String() string {
 		return "decision ended"
 	case RefusedModelChanged:
 		return "model changed"
+	case RefusedBusy:
+		return "busy"
 	default:
 		return "none"
 	}
@@ -246,11 +252,19 @@ func (s *Server) emit(a *access, kind ServerEventKind, why ServerRefusal, err er
 // decision that allowed after an event that ends it (see decisionEnded). A
 // decision that panics or calls runtime.Goexit is reported as failed and not
 // recovered: go-modbus answers the panic with exception 4 and closes the
-// connection after the Goexit, and nothing of the request takes effect.
+// connection after the Goexit, and nothing of the request takes effect. A
+// decision is counted in PendingDecisions while fn runs; with
+// MaxPendingDecisions running, fn is not called and the request is refused
+// with modbus.ErrServerDeviceBusy.
 func (s *Server) decide(ctx context.Context, a *access, points []DecodedPoint, fn func() error) error {
+	if !s.admitDecision() {
+		return s.refuse(a, RefusedBusy, modbus.ErrServerDeviceBusy, points)
+	}
 	endedBefore := ctx.Err() != nil
 	returned := false
 	defer func() {
+		// Released however fn ends, runtime.Goexit included.
+		s.pending.Add(-1)
 		if !returned {
 			_ = s.refuse(a, RefusedDecisionFailed, nil, points)
 		}
@@ -264,6 +278,27 @@ func (s *Server) decide(ctx context.Context, a *access, points []DecodedPoint, f
 		return s.refuse(a, RefusedDecisionEnded, modbus.ErrServerDeviceFailure, points)
 	}
 	return nil
+}
+
+// admitDecision counts a decision about to be asked, unless
+// MaxPendingDecisions are running; it reports whether it counted it.
+func (s *Server) admitDecision() bool {
+	for {
+		n := s.pending.Load()
+		if s.maxPending > 0 && n >= s.maxPending {
+			return false
+		}
+		if s.pending.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+// PendingDecisions returns the number of OnWrite and OnRead calls that have
+// not returned, across every Serve and go-modbus server of the Server; see
+// ServerOptions.MaxPendingDecisions. Since v0.15.0.
+func (s *Server) PendingDecisions() int {
+	return int(s.pending.Load())
 }
 
 // decisionEnded reports whether a decision that returned on ctx has ended,

@@ -66,6 +66,25 @@ The decision points (`ServerOptions.OnWrite`, `OnRead`, `Device.WriteOptions.Aut
 | Nothing set: a read allocates its answer only (1), a refused read nothing, a write 31, as v0.12.3 (go1.27.4) | `TestServerHotPathAllocationBudget` |
 | No callback of `ServerOptions` is dropped by `devicefile` | `TestServerOptionsCallbacks`, `TestServerOptions` (package `devicefile`) |
 
+## Callback isolation
+
+The rows C1 to C12 of otfabric/engineering `standards/concurrency.md` (callback regression evidence), for the application code go-sunspec calls: `ServerOptions.OnWrite`, `OnRead` and `OnEvent`, the function given to `Server.Update`, and `Device.WriteOptions.Authorize` and `OnEvent`. The new tests are in `callback_isolation_test.go`.
+
+| Row | Applies | Tests, or the reason it does not apply |
+|---|---|---|
+| C1 A callback blocks indefinitely | yes | `TestL11SlowOnWrite`, `TestC01SlowOnRead` (other clients read and write while the decision blocks), `TestL11SlowUpdate` |
+| C2 A callback re-enters the API that called it | yes | `TestL09OnWriteCallsServerMethods`, `TestL09OnWriteChangesItsModel`, `TestL09UpdateCallsServerMethods`; `TestC02ReentrantUpdateGivesUp` (an `Update` whose function changes its own model through the `Server` gives up after `MaxUpdateAttempts` with `ErrContended`) |
+| C3 A callback calls another API of the library | yes | `TestL09OnWriteCallsServerMethods`; no lock of the `Server` is held across a callback |
+| C4 A callback calls `Close` | as its nearest case | No `Close`: `TestL10OnWriteEndsServe` |
+| C5 Every execution reservation is occupied | yes | `TestC05PendingDecisionsAtCapacity`: with `MaxPendingDecisions` decisions running, a read that needs `OnRead` is refused at once with exception 6 without calling it, and served once the decision returned |
+| C6 Timeouts repeat under sustained load | yes | `TestC11PendingDecisionsOutliveServe`: a decision abandoned by one `Serve` still counts in the next |
+| C7 A result arrives after its deadline | yes | `TestServerDecisionEndsWithItsContext`, `TestWritePointAuthorizeLate`; `TestC11PendingDecisionsOutliveServe` (the late allow of an abandoned decision is refused, `RefusedDecisionEnded`, nothing stored) |
+| C8 An observer blocks or fails during a state change | open | `OnEvent` runs synchronously on the connection or the caller: a blocking `OnEvent` holds them, and a `runtime.Goexit` in it ends the connection after the write was stored, or `WritePoint` before it returns (`TestServerEventCannotChangeTheOutcome` records the current behaviour). A bounded asynchronous delivery would change what `OnEvent` guarantees in a published release, and awaits a compatibility decision |
+| C9 A store commits and then fails | n/a | No store |
+| C10 A callback panics or calls `runtime.Goexit` | yes | `TestServerDecisionDoesNotReturn`, `TestWritePointAuthorizeDoesNotReturn`, `TestOnWriteThatDoesNotReturnNormally`; `TestC10FailedDecisionReleasesItsCount` (a decision that panics or calls `runtime.Goexit` releases its count). No lock is held across a callback. `OnEvent`: C8 |
+| C11 Shutdown while a callback is abandoned | yes | `TestL15ServeShutdownCutShort`; `TestC11PendingDecisionsOutliveServe` (`Serve` returns at its bound with the decision running; it stays counted in `PendingDecisions` and against `MaxPendingDecisions` in the next `Serve`; its late allow is refused; once it returns the count is zero and no goroutine is left) |
+| C12 No callback is configured | yes | `TestServerHotPathAllocationBudget` |
+
 ## Budgets and boundaries
 
 | What | Test |
