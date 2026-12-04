@@ -1,5 +1,28 @@
 # go-sunspec Releases
 
+## v0.15.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.14.0
+
+Bounds the application code the `Server` waits for or retries: `OnWrite` and `OnRead` calls are counted across `Serve` calls and can be capped, and `Update` stops retrying. All exported changes are additions. Nothing changes on the wire unless `MaxPendingDecisions` is set.
+
+### Added
+
+- `ServerOptions.MaxPendingDecisions` and `Server.PendingDecisions`: the `OnWrite` and `OnRead` calls that have not returned are counted on the `Server`, across every `Serve` call and go-modbus server it runs behind, until they return (a panic and `runtime.Goexit` included). With the bound set and reached, a request that needs a decision is refused without calling it: exception 6 (`modbus.ErrServerDeviceBusy`) and the new refusal `RefusedBusy`. Zero, the default, sets no bound. Before, a decision that ignored its context and outlived its `Serve` was not counted anywhere, and each new `Serve` admitted new connections and decisions beside it. `devicefile.ServerOptions.MaxPendingDecisions` passes it on.
+- `ErrContended` and `MaxUpdateAttempts` (16).
+
+### Changed
+
+- **`Update` gives up after `MaxUpdateAttempts`.** When the model changed while its function ran, `Update` calls the function again, now at most `MaxUpdateAttempts` times in all; then it returns an error matching `ErrContended` and nothing changes. Before, it retried without bound: a function that changes its own model through the `Server` each time made `Update` call it for ever, and clients writing a model continuously could keep an update from committing. `SetPoint` and `SetValues`, which are `Update`, return it too.
+
+### Documentation
+
+- The `OnWrite` contract in API.md: what happens at capacity and across `Serve` calls. `Serve`, `Update`, ERRORS.md (`ErrContended`), LIMITATIONS.md.
+- TESTING.md: the callback isolation matrix (C1 to C12). C8 (`OnEvent` delivery) is open.
+
+---
+
 ## v0.14.0
 
 **Date:** 2026-11-30

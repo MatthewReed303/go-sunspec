@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-modbus"
@@ -141,6 +142,18 @@ type ServerOptions struct {
 	// reported: go-modbus reports every request (ServerConfig.Metrics,
 	// PDUTap). Since v0.13.0.
 	OnEvent func(ServerEvent)
+	// MaxPendingDecisions bounds the OnWrite and OnRead calls of the Server
+	// that have not returned, across every go-modbus server it runs behind
+	// and every Serve call: a call that ignores its context and outlives
+	// the Serve that started it (Serve returns after five seconds) still
+	// counts, and a later Serve does not start with a fresh count. When
+	// that many are running, a request that needs a decision is refused
+	// without calling OnWrite or OnRead, with modbus.ErrServerDeviceBusy
+	// (exception 6) and RefusedBusy. Zero or negative, the default, sets
+	// no bound: each go-modbus server's MaxClients is then the only one,
+	// and it does not survive a new Serve. Server.PendingDecisions reports
+	// the count. Since v0.15.0.
+	MaxPendingDecisions int
 }
 
 // ServerWrite describes a client write to a served device, as passed to
@@ -252,6 +265,11 @@ type Server struct {
 	onRead  func(ctx context.Context, r *ServerRead) error
 	onEvent func(ServerEvent)
 
+	// pending counts the OnWrite and OnRead calls that have not returned;
+	// maxPending bounds it when positive.
+	pending    atomic.Int64
+	maxPending int64
+
 	mu sync.RWMutex
 	// image holds the device map from the marker to the end marker;
 	// image[0] is the register at base.
@@ -301,6 +319,9 @@ func NewServer(opts *ServerOptions, models ...ServerModel) (*Server, error) {
 		s.onWrite = opts.OnWrite
 		s.onRead = opts.OnRead
 		s.onEvent = opts.OnEvent
+		if opts.MaxPendingDecisions > 0 {
+			s.maxPending = int64(opts.MaxPendingDecisions)
+		}
 	}
 	if s.regType != modbus.HoldingRegister && s.regType != modbus.InputRegister {
 		return nil, fmt.Errorf("sunspec: server: invalid register type %d: %w", s.regType, modbus.ErrUnexpectedParameters)
@@ -445,8 +466,9 @@ func (s *Server) Model(index int) (*DecodedModel, error) {
 // clients wrote, and modifies it; when fn returns nil the model is encoded
 // from the result and replaces the served registers.
 //
-// Nothing changes when Update returns an error: the error fn returned, the
-// error of EncodeModel for values that cannot be encoded, an error matching
+// Nothing changes when Update returns an error: the error fn returned,
+// ErrContended (see below), the error of EncodeModel for values that cannot
+// be encoded, an error matching
 // ErrModelLayout when the new values would change the model's length (a
 // different number of group instances), ErrUnknownModel for an index outside
 // the chain, or ErrEncode for a model served from raw registers (use
@@ -457,9 +479,12 @@ func (s *Server) Model(index int) (*DecodedModel, error) {
 // run their functions at the same time, and fn may call the Server's methods
 // to read. When the model changes while fn runs (a client write, another
 // update), Update calls fn again with a copy of the new values, so fn may be
-// called more than once and must do nothing but change its v: an fn that
-// changes this model through the Server each time it is called makes Update
-// call it for ever. v belongs to that call of fn and is valid only until fn
+// called more than once and must do nothing but change its v. After
+// MaxUpdateAttempts calls that each saw the model change, Update returns an
+// error matching ErrContended and nothing changes: an fn that changes this
+// model through the Server each time it is called gets it, as does an
+// update that clients' writes to the model keep overtaking (since v0.15.0;
+// before, Update called fn for ever). v belongs to that call of fn and is valid only until fn
 // returns: what fn leaves in it becomes the model's values, so keep v.Clone()
 // to use the values later. A panic in fn reaches the caller of Update, and
 // nothing changes.
@@ -474,7 +499,7 @@ func (s *Server) Update(index int, fn func(v *Values) error) error {
 	if m.schema == nil {
 		return &EncodeError{ModelID: m.id, Message: "the model is served from raw registers and has no values; use SetRegisters"}
 	}
-	for {
+	for attempt := 1; ; attempt++ {
 		s.mu.RLock()
 		values := m.values.Clone()
 		gen := m.gen
@@ -499,9 +524,19 @@ func (s *Server) Update(index int, fn func(v *Values) error) error {
 		if s.commitIf(m, gen, regs, values, slots) {
 			return nil
 		}
-		// The model changed while fn ran: run it again on the new values.
+		// The model changed while fn ran: run it again on the new values,
+		// a bounded number of times.
+		if attempt == MaxUpdateAttempts {
+			return fmt.Errorf("sunspec: server: model %d changed during each of %d attempts: %w",
+				m.id, MaxUpdateAttempts, ErrContended)
+		}
 	}
 }
+
+// MaxUpdateAttempts is the number of times Update calls its function before
+// it gives up with ErrContended because the model changed while each call
+// ran. Since v0.15.0.
+const MaxUpdateAttempts = 16
 
 // commitIf replaces the model's registers, values and slots when its
 // generation is still gen, and reports whether it did. slots nil keeps the
@@ -856,7 +891,10 @@ var serveShutdownTimeout = 5 * time.Second
 // cannot be listened on, and the shutdown error when connections do not end
 // within five seconds: one matching context.DeadlineExceeded, when a
 // request is still being served then (an OnWrite that does not return, say).
-// Serve does not wait for that request.
+// Serve does not wait for that request. Each call builds a new go-modbus
+// server, whose MaxClients counts only its own connections; an OnWrite or
+// OnRead left running by an earlier Serve counts in PendingDecisions and
+// against ServerOptions.MaxPendingDecisions until it returns.
 func (s *Server) Serve(ctx context.Context, conf *modbus.ServerConfig) error {
 	ms, err := modbus.NewServer(conf, s)
 	if err != nil {

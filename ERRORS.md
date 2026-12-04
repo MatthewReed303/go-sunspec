@@ -71,6 +71,7 @@ if errors.As(err, &dec) {
 | `ErrEncode` | Encode failure (via `*EncodeError`) |
 | `ErrValueOutOfRange` | A value does not fit its point: out of the type's range after scaling, equal to the type's "not implemented" value, a string longer than the point, more group instances than allowed, a `sunssf` value outside -10..10. Always together with `ErrEncode` |
 | `ErrModelLayout` | `NewServer`: a model without data registers, model ID 65535, or a chain past address 65535. `Update`, `SetValues`, `SetPoint`, `SetRegisters`: the change would alter the length or group structure of a served model |
+| `ErrContended` | `Update`, `SetValues`, `SetPoint`: the model changed while the update's function ran, `MaxUpdateAttempts` (16) times in a row; nothing changed. Since v0.15.0; before, `Update` retried without bound |
 | `ErrModelChainInvalid` | Re-export of `modbus.ErrSunSpecModelChainInvalid`: a zero-length model that is not the end marker, or a model that does not fit in the address space (it runs beyond address 65535, or leaves no room for the header after it) |
 | `ErrModelChainLimitExceeded` | Re-export of `modbus.ErrSunSpecModelChainLimitExceeded` |
 | `ErrWriteRefused` | `WritePoint`: `Device.WriteOptions.Authorize` refused the write (its error is wrapped), panicked, or allowed after the call's context ended (the context's error is wrapped); nothing is sent. Since v0.13.0 |

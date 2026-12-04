@@ -445,6 +445,7 @@ type ServerOptions struct {
     BaseAddress uint16         // address of the "SunS" marker; zero value is address 0
     RegType     modbus.RegType // HoldingRegister (default) or InputRegister
     OnWrite     func(ctx context.Context, w *ServerWrite) error
+    MaxPendingDecisions int    // OnWrite and OnRead calls not yet returned, across Serve calls; 0: no bound (since v0.15.0)
 }
 
 func NewServer(opts *ServerOptions, models ...ServerModel) (*Server, error)
@@ -457,7 +458,8 @@ func (s *Server) Model(index int) (*DecodedModel, error) // snapshot, decoded
 
 func (s *Server) SetPoint(index int, name string, value any) error
 func (s *Server) SetValues(index int, values *Values) error
-func (s *Server) Update(index int, fn func(v *Values) error) error
+func (s *Server) Update(index int, fn func(v *Values) error) error // ErrContended after MaxUpdateAttempts (since v0.15.0)
+func (s *Server) PendingDecisions() int                            // since v0.15.0
 func (s *Server) SetRegisters(index int, data []uint16) error
 
 func (s *Server) Serve(ctx context.Context, conf *modbus.ServerConfig) error
@@ -539,6 +541,7 @@ with the `Server` locked and must not call its methods.
 | May it change the `ServerWrite` | Yes, to no effect: `Registers`, `Points` and `Model` (its `RawRegisters` included) are copies that belong to `OnWrite`. What is stored is what the client wrote |
 | What a panic or `runtime.Goexit` does | Behind a go-modbus server (`Serve`, `modbus.NewServer`), go-modbus recovers a panic, logs it with its stack at error level and answers exception 4; after a `runtime.Goexit` go-modbus v1.24.0 closes the connection and frees its slot. The write does not take effect, it is reported to `OnEvent` as `RefusedDecisionFailed`, and the `Server` keeps serving. A direct caller of `HandleHoldingRegisters` gets the panic |
 | What the client holds meanwhile | Its connection, its go-modbus `MaxClients` slot and per-host count, and the requests it sent after this one, which wait |
+| At capacity, and across `Serve` calls | Each `OnWrite` and `OnRead` call counts in `Server.PendingDecisions()` until it returns, also when the `Serve` that started it has returned and a new one runs. With `ServerOptions.MaxPendingDecisions` calls running, a request that needs a decision is refused without asking: `modbus.ErrServerDeviceBusy` (exception 6), `RefusedBusy`. Zero, the default, sets no bound; go-modbus's `MaxClients` then bounds one go-modbus server's connections only, and each `Serve` builds a new one. Since v0.15.0 |
 | What ends a pending decision | What ends go-modbus's own decisions (`ServerConfig.Authorizer`): the server's stop (`Shutdown`, `Stop`, the end of `Serve`'s context) and `modbus.Server.CloseConnection` of the connection. An `OnWrite` that returns nil after either, also when its client had left before, has refused: exception 4, nothing changes, `RefusedDecisionEnded` (since v0.13.0; before, the write took effect). The `Server` asks `modbus.DecisionEnded(ctx)` when the decision returns. A client that disconnects does not end a decision: a write go-modbus read from it is decided and, allowed, stored, as go-modbus serves it (since v0.14.0; v0.13.0 refused a write whose client left while `OnWrite` ran, as it could not tell the events apart). Called directly with a context that is not go-modbus's, a decision ends when that context is cancelled while `OnWrite` runs (unless its cause matches `modbus.ErrConnectionEnded`); one already done when `OnWrite` was called stands |
 | Kind | Supplemental: it runs after the `Server`'s checks (and after go-modbus's `Authorizer`) and can only refuse |
 | What it grants | One write; the next one is asked again |
@@ -578,7 +581,8 @@ coils, discrete inputs and every other function code are refused with exception
 (`ServerReadRefused`, `ServerWriteRefused`), with a `ServerRefusal` that says
 by what: `RefusedUnit`, `RefusedAddress` (its own checks, a read-only point
 among them), `RefusedByDecision`, `RefusedDecisionFailed`,
-`RefusedDecisionEnded`, `RefusedModelChanged`. An event carries the client's
+`RefusedDecisionEnded`, `RefusedModelChanged`, `RefusedBusy` (since
+v0.15.0). An event carries the client's
 address and role, go-modbus's `ConnectionID` and `RequestSeq` of the request
 (since v0.14.0), the request's unit ID, function code and range, the models
 the range covers, and for a write that passed the checks the points it
@@ -623,10 +627,12 @@ without the `Server`'s lock held (since v0.11.0; before, it ran once, with the
 - When the model changes while it runs (a client write, another update),
   `Update` calls it again with a copy of the new values, and stores only the
   result of the last call. So it may be called more than once and must do
-  nothing but change its `v`: no counting, no I/O that must happen once. A
-  function that itself changes the same model through the `Server` each time
-  it is called makes `Update` call it for ever, and a slow function on a model
-  that others change all the time is called again each time.
+  nothing but change its `v`: no counting, no I/O that must happen once. After
+  `MaxUpdateAttempts` (16) calls that each saw the model change, `Update`
+  returns an error matching `ErrContended` and nothing changes: a function
+  that itself changes the same model through the `Server` each time it is
+  called gets it, and so does a slow function on a model that clients keep
+  writing (since v0.15.0; before, `Update` called it for ever).
 - `v` belongs to that call and is valid only until the function returns: what
   it leaves in `v` becomes the model's values. Keep `v.Clone()` to use the
   values later; changing `v` itself after the return is a data race with the
@@ -764,6 +770,7 @@ type ServerOptions struct {
     SilentToOtherUnits bool
     RegType            modbus.RegType
     OnWrite            func(ctx context.Context, w *sunspec.ServerWrite) error
+    MaxPendingDecisions int    // see sunspec.ServerOptions (since v0.15.0)
 }
 
 func Capture(ctx context.Context, device *sunspec.Device, raw bool) (*File, error)

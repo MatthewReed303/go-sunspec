@@ -43,6 +43,14 @@ Device methods are safe for concurrent use to the same extent as the underlying 
 
 See ERRORS.md for sentinels, typed errors, and relationship to Modbus errors.
 
+## Constants
+
+```go
+const MaxUpdateAttempts = 16
+```
+
+MaxUpdateAttempts is the number of times Update calls its function before it gives up with ErrContended because the model changed while each call ran. Since v0.15.0.
+
 ## Variables
 
 ```go
@@ -79,6 +87,13 @@ var (
 	// a model has no data registers or uses the end marker's ID, or an update
 	// would change the length of a model that is being served.
 	ErrModelLayout = errors.New("sunspec: invalid model layout")
+
+	// ErrContended is returned by Server.Update, and so by SetPoint and
+	// SetValues, when the model changed while the update's function ran,
+	// MaxUpdateAttempts times in a row: nothing changed. Retry later, or
+	// make the function not change the model through the Server.
+	// Since v0.15.0.
+	ErrContended = errors.New("sunspec: model kept changing during the update")
 
 	// ErrPartialRead indicates some registers could not be read while splitting
 	// a multi-chunk Modbus read. The underlying Modbus error is wrapped.
@@ -856,6 +871,9 @@ ProbeAttempt holds one base-address probe during SunSpec detection.
 ```go
 type Server struct {
 
+	// pending counts the OnWrite and OnRead calls that have not returned;
+	// maxPending bounds it when positive.
+
 	// image holds the device map from the marker to the end marker;
 	// image[0] is the register at base.
 
@@ -958,6 +976,14 @@ func (s *Server) Models() []ModelHeader
 
 Models returns where each model sits in the device map, in chain order, without the end marker: what a client's discovery finds. The position of a model in the result is the index the other methods take.
 
+#### func (Server) PendingDecisions
+
+```go
+func (s *Server) PendingDecisions() int
+```
+
+PendingDecisions returns the number of OnWrite and OnRead calls that have not returned, across every Serve and go-modbus server of the Server; see ServerOptions.MaxPendingDecisions. Since v0.15.0.
+
 #### func (Server) RegType
 
 ```go
@@ -981,7 +1007,7 @@ Serve listens as conf says and serves the device until ctx is done, then shuts t
 
 and the one place where this package opens a listener; use those calls directly to control the lifecycle yourself. conf.URL selects the transport (go-modbus serves "tcp://host:port" and "tcp+tls://host:port"); conf also carries the idle timeout, client limit, TLS material, logger and metrics.
 
-Serve returns the go-modbus error when conf is invalid or the address cannot be listened on, and the shutdown error when connections do not end within five seconds: one matching context.DeadlineExceeded, when a request is still being served then (an OnWrite that does not return, say). Serve does not wait for that request.
+Serve returns the go-modbus error when conf is invalid or the address cannot be listened on, and the shutdown error when connections do not end within five seconds: one matching context.DeadlineExceeded, when a request is still being served then (an OnWrite that does not return, say). Serve does not wait for that request. Each call builds a new go-modbus server, whose MaxClients counts only its own connections; an OnWrite or OnRead left running by an earlier Serve counts in PendingDecisions and against ServerOptions.MaxPendingDecisions until it returns.
 
 #### func (Server) SetPoint
 
@@ -1025,9 +1051,9 @@ func (s *Server) Update(index int, fn func(v *Values) error) error
 
 Update changes the values of the model at index of the chain in one atomic step. fn receives a copy of the model's current values, including what clients wrote, and modifies it; when fn returns nil the model is encoded from the result and replaces the served registers.
 
-Nothing changes when Update returns an error: the error fn returned, the error of EncodeModel for values that cannot be encoded, an error matching ErrModelLayout when the new values would change the model's length (a different number of group instances), ErrUnknownModel for an index outside the chain, or ErrEncode for a model served from raw registers (use SetRegisters).
+Nothing changes when Update returns an error: the error fn returned, ErrContended (see below), the error of EncodeModel for values that cannot be encoded, an error matching ErrModelLayout when the new values would change the model's length (a different number of group instances), ErrUnknownModel for an index outside the chain, or ErrEncode for a model served from raw registers (use SetRegisters).
 
-fn runs on the goroutine that called Update, without the Server's lock held: requests are served while it runs, updates made on other goroutines run their functions at the same time, and fn may call the Server's methods to read. When the model changes while fn runs (a client write, another update), Update calls fn again with a copy of the new values, so fn may be called more than once and must do nothing but change its v: an fn that changes this model through the Server each time it is called makes Update call it for ever. v belongs to that call of fn and is valid only until fn returns: what fn leaves in it becomes the model's values, so keep v.Clone() to use the values later. A panic in fn reaches the caller of Update, and nothing changes.
+fn runs on the goroutine that called Update, without the Server's lock held: requests are served while it runs, updates made on other goroutines run their functions at the same time, and fn may call the Server's methods to read. When the model changes while fn runs (a client write, another update), Update calls fn again with a copy of the new values, so fn may be called more than once and must do nothing but change its v. After MaxUpdateAttempts calls that each saw the model change, Update returns an error matching ErrContended and nothing changes: an fn that changes this model through the Server each time it is called gets it, as does an update that clients' writes to the model keep overtaking (since v0.15.0; before, Update called fn for ever). v belongs to that call of fn and is valid only until fn returns: what fn leaves in it becomes the model's values, so keep v.Clone() to use the values later. A panic in fn reaches the caller of Update, and nothing changes.
 
 Before v0.11.0 fn ran with the Server locked, once, and must not call the Server's methods.
 
@@ -1246,6 +1272,18 @@ type ServerOptions struct {
 	// reported: go-modbus reports every request (ServerConfig.Metrics,
 	// PDUTap). Since v0.13.0.
 	OnEvent func(ServerEvent)
+	// MaxPendingDecisions bounds the OnWrite and OnRead calls of the Server
+	// that have not returned, across every go-modbus server it runs behind
+	// and every Serve call: a call that ignores its context and outlives
+	// the Serve that started it (Serve returns after five seconds) still
+	// counts, and a later Serve does not start with a fresh count. When
+	// that many are running, a request that needs a decision is refused
+	// without calling OnWrite or OnRead, with modbus.ErrServerDeviceBusy
+	// (exception 6) and RefusedBusy. Zero or negative, the default, sets
+	// no bound: each go-modbus server's MaxClients is then the only one,
+	// and it does not survive a new Serve. Server.PendingDecisions reports
+	// the count. Since v0.15.0.
+	MaxPendingDecisions int
 }
 ```
 
@@ -1328,6 +1366,10 @@ const (
 	// write, an update), so the write OnWrite allowed is not the one that
 	// would be stored. Exception 4.
 	RefusedModelChanged
+	// RefusedBusy: ServerOptions.MaxPendingDecisions OnWrite and OnRead
+	// calls were running, so the request was refused without asking.
+	// Exception 6 (modbus.ErrServerDeviceBusy). Since v0.15.0.
+	RefusedBusy
 )
 ```
 

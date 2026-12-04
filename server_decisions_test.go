@@ -667,7 +667,7 @@ func TestServerEventsOfTheServerAlone(t *testing.T) {
 			t.Errorf("kind %d has no name", s)
 		}
 	}
-	for r := ServerRefusal(0); r <= RefusedModelChanged; r++ {
+	for r := ServerRefusal(0); r <= RefusedBusy; r++ {
 		if r.String() == "" {
 			t.Errorf("refusal %d has no name", r)
 		}
