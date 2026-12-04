@@ -44,6 +44,14 @@ What go-sunspec does not do, and what has not been verified. For the API contrac
 - Decisions grant one request. There is no decision point for a connection at the SunSpec layer: that is go-modbus's (`ServerConfig.AllowClient`, `ConnectionAuthorizer`, and `CloseConnection` on the `modbus.Server`).
 - Modbus has no authentication of its own: see [SECURITY.md](SECURITY.md).
 
+## Inherited from go-modbus
+
+go-sunspec runs on go-modbus v1.28.0, whose own policy 1.8 review (otfabric/engineering `audit/reviews/policy-1.8/go-modbus.md`) still lists three open findings. They reach go-sunspec through the go-modbus client and server it is given, and keep its policy pin at 1.7 until go-modbus closes them:
+
+- **MB-3, the client.** The client's callbacks and its logger run while a request holds the client's turn: `Config.Logger`, connection metrics, `RetryPolicy` and its observers, and a redialling `Dialer`. One that blocks holds every other request of that client until each request's context ends. This reaches `Detect`, `Discover`, `ReadModels`, `Device.WritePoint` and `devicefile.Capture` when the caller's client sets any of them. `WriteOptions.Authorize` and `OnEvent` run outside the turn.
+- **MB-4, `Serve`.** `Serve` returns at its five-second bound with an `OnWrite` or `OnRead` still running. go-modbus then keeps a goroutine of its own beside the callback's until the callback returns: the one its `Shutdown` started to wait for the connection goroutines (go-modbus v1.28.0 `server.go:841`). The callback stays counted in `PendingDecisions`.
+- **MB-7, tests.** go-modbus has no tests for its connection goroutine against the C rows. go-sunspec's tests of `OnWrite` and `OnRead` (TESTING.md, Callback isolation) cover the behaviour a `Server` relies on, through a real go-modbus server.
+
 ## Memory
 
 Figures for 64-bit platforms, measured with `runtime.MemStats` around one call; the tests named pin a budget above them.
