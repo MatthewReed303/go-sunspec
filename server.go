@@ -256,7 +256,9 @@ type ServerWrite struct {
 // Two layers decide a request. go-modbus decides the Modbus request by what
 // it knows: the connection (ServerConfig.AllowClient, ConnectionAuthorizer)
 // and the function code, unit ID and register range of each request
-// (ServerConfig.Authorizer), before the Server is called. The Server decides
+// (ServerConfig.Authorizer), before the Server is called; go-modbus waits
+// for each of those hooks at most its own timeout and refuses when it has
+// not answered by then (go-modbus v1.32.0). The Server decides
 // what only it knows, the SunSpec meaning of those registers: which model
 // and which points a request reads or writes. Its own checks come first (the
 // unit ID, the register type, the range, a write of whole writable points);
