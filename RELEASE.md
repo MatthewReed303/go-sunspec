@@ -1,5 +1,24 @@
 # go-sunspec Releases
 
+## v0.17.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.16.0
+
+Built on go-modbus v1.32.0 (was v1.31.0). go-sunspec's code is unchanged; its tests pass with the race detector. The exported API is unchanged. Because go-sunspec now requires go-modbus v1.32.0, the behaviour changes of that release reach the servers that `Serve` builds, and the clients its users build, so this is a minor: see Breaking and go-modbus RELEASE.md v1.32.0 with its [upgrading notes](https://github.com/otfabric/go-modbus/blob/main/docs/upgrading.md).
+
+### Breaking
+
+- **The decision hooks of the go-modbus server are bounded and fail closed.** Before: `ServerConfig.AllowClient`, `Authorizer` and `ConnectionAuthorizer`, passed to `Serve` (or to `modbus.NewServer` with a `Server` as handler), ran on the connection's goroutine without a bound of go-modbus's. Now: go-modbus waits for each call at most its timeout (`AllowClientTimeout`, `AuthorizerTimeout`, `ConnectionAuthorizerTimeout`; default 5 s, at most 1 min) and refuses the connection, or answers the request with Server Device Failure, when the hook has not answered by then, or panics or exits; the request never reaches the `Server`. Who notices: an application whose hook takes longer than 5 s; raise its timeout. `OnRead` and `OnWrite` are go-sunspec's and are unchanged.
+- **`ServerConfig` values go-modbus now refuses.** Before: `Serve` accepted a `StopTimeout` above 10 min and a `ConfigureTLS` that sets `Rand`. Now: `Serve` returns go-modbus's configuration error for either. Who notices: a caller that passes such a `ServerConfig`; `Serve` itself sets neither.
+- **Clients.** A `modbus.Client` that reads or writes through go-sunspec is the application's, so its configuration is the application's: with go-modbus v1.32.0 an attempt whose outcome is unknown is never retried (`WritePoint` then returns an error matching `modbus.ErrOutcomeUnknown` instead of a retried success), an `ExponentialBackoff` with `MaxAttempts` 0 retries 3 times instead of without limit, and `Config.Timeout` above 10 min is refused. Who notices: applications that set `RetryOnTimeout` or `MaxAttempts` 0, or a very long `Timeout`.
+
+### Changed
+
+- go-modbus v1.31.0 → v1.32.0 in go.mod; README states the requirement. The `Server` doc's "Decision points" says that go-modbus bounds its hooks.
+
+---
+
 ## v0.16.0
 
 **Date:** 2026-12-04
