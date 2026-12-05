@@ -650,6 +650,20 @@ func dial(t testing.TB, addr string, timeout time.Duration) *modbus.Client {
 	return client
 }
 
+// Serve refuses a ServerConfig whose TLSHandshakeTimeout is above
+// go-modbus's MaxTimeout (go-modbus v1.33.0), before it listens.
+func TestServerServeRefusesTLSHandshakeTimeoutAboveTheCap(t *testing.T) {
+	t.Cleanup(leakCheck(t))
+	srv := ctlServer(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := srv.Serve(ctx, &modbus.ServerConfig{URL: "tcp://" + listenAddr(t), Logger: modbus.NopLogger(), TLSHandshakeTimeout: modbus.MaxTimeout + time.Nanosecond})
+	var ce *modbus.ConfigurationError
+	if !errors.As(err, &ce) || ce.Field != "TLSHandshakeTimeout" {
+		t.Errorf("Serve with TLSHandshakeTimeout above MaxTimeout: %v, want a ConfigurationError for TLSHandshakeTimeout", err)
+	}
+}
+
 func TestServerServe(t *testing.T) {
 	// Nothing is left running: not by a Serve that ended, and not by one
 	// that could not start.
