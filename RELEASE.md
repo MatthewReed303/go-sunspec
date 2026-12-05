@@ -1,5 +1,33 @@
 # go-sunspec Releases
 
+## v0.18.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.17.0
+
+Built on go-modbus v1.33.0 (was v1.32.0). go-sunspec's code is unchanged and its tests pass with the race detector. The exported API is unchanged. go-sunspec now requires go-modbus v1.33.0, so that release's behaviour changes reach two places: the servers that `Serve` builds from the caller's `ServerConfig`, and the clients that go-sunspec's users build. This makes the release a minor: see Breaking, and go-modbus RELEASE.md v1.33.0 with its [upgrading notes](https://github.com/otfabric/go-modbus/blob/main/docs/upgrading.md).
+
+### Breaking
+
+- **`Serve` refuses a `TLSHandshakeTimeout` above 10 minutes.**
+  - Before: `Serve` passed any `ServerConfig.TLSHandshakeTimeout` to go-modbus.
+  - Now: a value above `modbus.MaxTimeout` (10 min) makes `Serve` return go-modbus's configuration error before it listens.
+  - Who notices: a caller that gives a TLS handshake more than 10 minutes. `Serve` itself does not set the field.
+- **Clients.** A `modbus.Client` that reads or writes through go-sunspec belongs to the application, and so does its configuration. With go-modbus v1.33.0:
+  - `Config.DialTimeout` above 10 min is refused by `modbus.New`.
+  - At most MaxConns+1 calls of an application's `RetryPolicy.ShouldRetry` run at once. A further failing request is not retried and fails closed with `ErrDecisionTimedOut`.
+  - Who notices: applications with a dial timeout above 10 minutes, or a slow `ShouldRetry` together with many concurrent failing requests.
+
+### Changed
+
+- go-modbus v1.32.0 → v1.33.0 in go.mod. The README states the requirement.
+
+### Tests
+
+- `TestServerServeRefusesTLSHandshakeTimeoutAboveTheCap`: `Serve` with a `TLSHandshakeTimeout` above `MaxTimeout` returns a `ConfigurationError` for that field. At go-modbus v1.32.0 it fails: `Serve` started.
+
+---
+
 ## v0.17.0
 
 **Date:** 2026-12-05
