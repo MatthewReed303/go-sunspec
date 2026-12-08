@@ -20,8 +20,10 @@ import (
 // report as a usable value.
 var ErrPointNotWritable = errors.New("sunspec: point not writable")
 
-// WritePoint writes one top-level point of a model instance and returns the
-// point as the device reports it afterwards.
+// WritePoint writes one point of a model instance and returns the point as
+// the device reports it afterwards. name is a point of the top-level group
+// or, since v0.19.0, the point path of a point in a group (see
+// DecodedModel.PointAt): "PFWInj.PF", "Crv[1].Pt[2].V".
 //
 // It is the only method of this package that sends a write. It reads the
 // model first, so that the header is checked (ErrModelChanged) and the
@@ -34,14 +36,16 @@ var ErrPointNotWritable = errors.New("sunspec: point not writable")
 // A point that is not "RW" in the schema, a count point (of a group at any
 // depth of the model, as EncodeModel sees it), a model without a
 // schema and a Device on input registers fail with ErrPointNotWritable, and
-// a name that is not a point of the top-level group with ErrPointNotFound,
-// before anything is sent. A value the encoder refuses fails with its
+// a name that is not a point of the top-level group, a path that names no
+// point of the schema or an instance the device does not hold, with
+// ErrPointNotFound, before anything is sent. A value the encoder refuses fails with its
 // *EncodeError. A device that refuses the write returns its Modbus
 // exception (modbus.ErrIllegalDataAddress, say).
 //
 // A point whose schema names a scale factor point is written only when the
-// device reports that scale factor, in the read before the write, as a usable
-// value: implemented and within -10..10. Otherwise the engineering value
+// device reports that scale factor (in the point's group instance or an
+// enclosing one, as the decoder looks it up), in the read before the write,
+// as a usable value: implemented and within -10..10. Otherwise the engineering value
 // cannot be converted to the device's registers, and WritePoint fails with
 // ErrPointNotWritable, saying why, before anything is sent. A []uint16 value
 // is not scaled and is written as the point's registers whatever the scale
@@ -86,42 +90,52 @@ func (d *Device) writePoint(ctx context.Context, inst ModelInstance, name string
 		return nil, fmt.Errorf("%w: model %d has no schema", ErrPointNotWritable, inst.Header.ID)
 	}
 	top := inst.Schema.Group
-	var size, offset int
-	var sf string
-	found, symbol := false, false
-	for i := range top.Points {
-		pm := &top.Points[i]
-		if pm.Name != name {
-			continue
-		}
-		if pm.Access != "RW" {
-			return nil, fmt.Errorf("%w: %s of model %d has access %q", ErrPointNotWritable, name, inst.Header.ID, pm.Access)
-		}
-		if countsGroups(top, name) {
-			// Also the count of a group nested further in, as the encoder
-			// sees it.
-			return nil, fmt.Errorf("%w: %s of model %d counts the instances of a group", ErrPointNotWritable, name, inst.Header.ID)
-		}
-		size, offset, sf, found = pm.Size, pm.Offset, pm.SF, true
-		symbol = isSymbol(pm, value)
-		break
+	steps, pname, err := parsePointPath(name)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrPointNotFound, err)
 	}
-	if !found {
-		return nil, fmt.Errorf("%w: no top-level point %q in model %d", ErrPointNotFound, name, inst.Header.ID)
+	gm, err := schemaAt(top, steps, name, inst.Header.ID)
+	if err != nil {
+		return nil, err
 	}
+	pm := gm.Point(pname)
+	if pm == nil {
+		if len(steps) == 0 {
+			return nil, fmt.Errorf("%w: no top-level point %q in model %d", ErrPointNotFound, name, inst.Header.ID)
+		}
+		return nil, fmt.Errorf("%w: %s: no point %q in group %s of model %d", ErrPointNotFound, name, pname, gm.Name, inst.Header.ID)
+	}
+	if pm.Access != "RW" {
+		return nil, fmt.Errorf("%w: %s of model %d has access %q", ErrPointNotWritable, name, inst.Header.ID, pm.Access)
+	}
+	if countsGroups(gm, pname) {
+		// Also the count of a group nested further in, as the encoder
+		// sees it.
+		return nil, fmt.Errorf("%w: %s of model %d counts the instances of a group", ErrPointNotWritable, name, inst.Header.ID)
+	}
+	symbol := isSymbol(pm, value)
 
 	dm, err := d.ReadModel(ctx, inst)
 	if err != nil {
 		return nil, err
 	}
-	if _, raw := value.([]uint16); !raw && !symbol && value != nil && sf != "" {
-		if reason := unusableSF(dm, sf); reason != "" {
+	g, sc := decodedAt(dm.Group, steps)
+	before := g.Point(pname)
+	if before == nil {
+		return nil, fmt.Errorf("%w: %s: model %d as read does not hold that instance", ErrPointNotFound, name, inst.Header.ID)
+	}
+	if _, raw := value.([]uint16); !raw && !symbol && value != nil && pm.SF != "" {
+		if reason := unusableSF(sc, pm.SF); reason != "" {
 			return nil, fmt.Errorf("%w: %s of model %d is scaled by %s, %s; give its registers as []uint16 to write them unscaled",
-				ErrPointNotWritable, name, inst.Header.ID, sf, reason)
+				ErrPointNotWritable, name, inst.Header.ID, pm.SF, reason)
 		}
 	}
 	values := dm.Values()
-	values.Set(name, value)
+	target := valuesAt(values, steps)
+	if target == nil {
+		return nil, fmt.Errorf("%w: %s: model %d as read does not hold that instance", ErrPointNotFound, name, inst.Header.ID)
+	}
+	target.Set(pname, value)
 	regs, err := EncodeModel(inst.Schema, values)
 	if err != nil {
 		return nil, err
@@ -133,8 +147,12 @@ func (d *Device) writePoint(ctx context.Context, inst ModelInstance, name string
 		return nil, fmt.Errorf("%w: model %d encodes to %d registers, the device has %d",
 			ErrPointNotWritable, inst.Header.ID, len(regs), int(inst.Header.Length)+2)
 	}
+	offset, size := before.RegisterOffset, pm.Size
+	if offset < 0 || offset+size > len(regs) {
+		return nil, fmt.Errorf("%w: %s of model %d lies outside its %d registers", ErrPointNotWritable, name, inst.Header.ID, len(regs))
+	}
 	addr := mustUint16(int(inst.Header.StartAddress) + offset)
-	if err := d.sendWrite(ctx, inst, name, value, dm.Point(name), addr, regs[offset:offset+size], ev); err != nil {
+	if err := d.sendWrite(ctx, inst, name, value, before, addr, regs[offset:offset+size], ev); err != nil {
 		return nil, fmt.Errorf("sunspec: write %s of model %d: %w", name, inst.Header.ID, err)
 	}
 	return d.ReadPoint(ctx, inst, name)
@@ -155,19 +173,20 @@ func isSymbol(pm *registry.PointMeta, value any) bool {
 	}
 }
 
-// unusableSF says why the scale factor sf of a top-level point of dm cannot
-// scale a value, or returns "" when it can: a literal exponent, or a sunssf
-// point of the top-level group that is implemented and within -10..10. It
-// resolves the scale factor as the decoder does for a point that is
-// implemented, whatever the point itself holds now.
-func unusableSF(dm *DecodedModel, sf string) string {
+// unusableSF says why the scale factor sf of a point decoded in scope sc
+// cannot scale a value, or returns "" when it can: a literal exponent, or a
+// sunssf point of the point's group instance or an enclosing one that is
+// implemented and within -10..10. It resolves the scale factor as the
+// decoder does for a point that is implemented, whatever the point itself
+// holds now.
+func unusableSF(sc *scope, sf string) string {
 	if _, ok := literalSF(sf); ok {
 		return ""
 	}
-	if dm.Group == nil || dm.Group.Point(sf) == nil {
+	if sc.lookup(sf) == nil {
 		return "which the model as read does not hold"
 	}
-	v, ok := (&scope{group: dm.Group}).scaleFactor(sf)
+	v, ok := sc.scaleFactor(sf)
 	switch {
 	case !ok:
 		return "which the device reports as not implemented"

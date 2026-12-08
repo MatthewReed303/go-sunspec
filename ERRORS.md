@@ -62,7 +62,7 @@ if errors.As(err, &dec) {
 |----------|---------|
 | `ErrNotSunSpec` | Detect/Discover found no SunSpec marker at probed bases |
 | `ErrUnknownModel` | `ReadModelByID`: ID absent from `Device.Discovery.Models` |
-| `ErrPointNotFound` | `ReadPoint`: name not present in the decoded model; `WritePoint`: name not a point of the top-level group |
+| `ErrPointNotFound` | `ReadPoint`: name not present in the decoded model; `WritePoint`: name not a point of the top-level group, or a point path that names no point (since v0.19.0) |
 | `ErrPointNotWritable` | `WritePoint`: schema access not `RW`, a count point (of a group nested at any depth), a model without a schema or with more registers on the device than the schema describes, a `Device` on input registers, or (since v0.11.0) an engineering value for a point whose scale factor the device does not report as a usable value; nothing is sent |
 | `ErrDecode` | Decode failure (usually via `*DecodeError`) |
 | `ErrPartialRead` | A read that needs several requests failed on one of them, the first included; the registers read before it are returned (none when the first failed). `ReadModels`: also a long model the batch stopped in the middle of, together with `batch.ErrNotAttempted` (since v0.12.0) |
