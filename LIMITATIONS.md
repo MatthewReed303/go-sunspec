@@ -19,7 +19,7 @@ What go-sunspec does not do, and what has not been verified. For the API contrac
 
 ## Reading
 
-- The client reads with function codes 03 and 04 only, except `WritePoint`, which writes one top-level `RW` point with FC 16. It does not write points of repeating groups, several points in one request, or with FC 06. Between its read of the scale factor and the write the device may change it. An engineering value is not written while the device reports the point's scale factor as not implemented or outside -10..10 (`ErrPointNotWritable`): only the point's registers, as `[]uint16`, can be written then.
+- The client reads with function codes 03 and 04 only, except `WritePoint`, which writes one `RW` point with FC 16 (a point of a group, named by its point path, since v0.19.0). It does not write several points in one request, or with FC 06. Between its read of the scale factor and the write the device may change it. An engineering value is not written while the device reports the point's scale factor as not implemented or outside -10..10 (`ErrPointNotWritable`): only the point's registers, as `[]uint16`, can be written then.
 - **A model read is not atomic across requests.** Modbus allows 125 registers per request, so a longer model takes several, and a device can change between them. `ReadModel` compares the ID and length registers with discovery, not the data.
 - `DecodeModel` does no such comparison: it uses the schema it is given, whatever the ID and length registers say.
 - `ReadPoint` returns the first point of that name, so for a repeating group the one of the first instance.

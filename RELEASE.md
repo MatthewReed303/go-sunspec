@@ -1,5 +1,30 @@
 # go-sunspec Releases
 
+## v0.19.0
+
+**Date:** unreleased
+**Previous release:** v0.18.0
+
+Points in groups are written and read by their point path: the DER controls of IEEE 1547 (the power factor settings of model 704, the curves of models 705 to 712) are in groups, and `WritePoint` wrote the top-level group only.
+
+### Added
+
+- **Point paths.** `"PFWInj.PF"` names point `PF` of the group `PFWInj` (which occurs once), `"Crv[2].Pt[3].V"` point `V` of the third `Pt` of the second `Crv`; instances are counted from 1, as `DecodedGroup.Index` counts them. `DecodedModel.PointAt(path)` returns the point a path names.
+- **`WritePoint` takes a point path.** It writes the point of that group instance, scaled by the scale factor the decoder resolves for it (its own group instance first, then the enclosing ones), with the same checks as a top-level point: access `RW`, not a count point, a usable scale factor, nothing sent before every check passed. A path that names no point of the schema, a repeating group without its instance or an instance the device does not hold fails with `ErrPointNotFound` before anything is sent.
+- **`ReadPoint` takes a point path.** A name without a dot or a bracket is looked up as before.
+
+### Changed
+
+- A name with a dot or a bracket given to `WritePoint` or `ReadPoint` is read as a point path. No point of the SunSpec models has such a name; before, it failed with `ErrPointNotFound`.
+
+### Tests
+
+- `TestWritePointPath`, `TestWritePointPathRefusals`, `TestWritePointPathGroupOnce`: points of repeating, nested and once-occurring groups written and read back, their neighbours unchanged, every refusal before anything is sent.
+- `TestWritePointPathOfRegistryModels`: model 704 `PFWInj.PF` (scaled by the top-level `PF_SF`) and `PFWInj.Ext`, model 705 `Crv[1].Pt[2].V`.
+- `TestParsePointPath`, `TestPointAt`.
+
+---
+
 ## v0.18.0
 
 **Date:** 2026-12-05

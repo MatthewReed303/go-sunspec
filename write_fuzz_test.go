@@ -42,6 +42,11 @@ func FuzzWritePoint(f *testing.F) {
 	f.Add(uint8(1), "X", uint8(0), int64(1), 0.0, "", []byte{}, false)
 	f.Add(uint8(0), "Lim_SF", uint8(0), int64(-40), 0.0, "", []byte{}, false)
 	f.Add(uint8(0), "Rw", uint8(0), int64(-29), 0.0, "", []byte{}, true)
+	f.Add(uint8(2), "Crv[1].En", uint8(4), int64(0), 0.0, "OFF", []byte{}, false)
+	f.Add(uint8(2), "Crv[1].Pt[1].X", uint8(1), int64(0), 2.5, "", []byte{}, false)
+	f.Add(uint8(2), "Crv[1].Pt[1].Y", uint8(0), int64(1), 0.0, "", []byte{}, false)
+	f.Add(uint8(2), "Crv[1].X_SF", uint8(0), int64(-2), 0.0, "", []byte{}, false)
+	f.Add(uint8(2), "Crv.En", uint8(0), int64(1), 0.0, "", []byte{}, false)
 
 	var proxy *chaosProxy
 	dev, srv := writeTargetVia(f, ctlServer(f, nil), modbus.Config{Timeout: 2 * time.Second}, func(addr string) string {
@@ -111,27 +116,25 @@ func FuzzWritePoint(f *testing.F) {
 			}
 			return
 		}
-		var lo, hi int
-		for _, pm := range inst.Schema.Group.Points {
-			if pm.Name == name {
-				lo = int(inst.Header.StartAddress) - int(srv.BaseAddress()) + pm.Offset
-				hi = lo + pm.Size
-			}
-		}
-		if pm := inst.Schema.Group.Points; hi == 0 {
-			t.Fatalf("WritePoint(%q) succeeded on a point not in %v", name, pm)
-		}
-		for k := range after {
-			if (k < lo || k >= hi) && after[k] != before[k] {
-				t.Fatalf("WritePoint(%q, %#v) changed register %d", name, value, int(srv.BaseAddress())+k)
-			}
-		}
+		// A write leaves the layout as it was (count points are not
+		// written), so the point is where it was.
 		index := slices.IndexFunc(dev.Discovery.Models, func(m ModelInstance) bool { return m.Header.StartAddress == inst.Header.StartAddress })
 		dm, err := srv.Model(index)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if held := dm.Point(name); held == nil || !reflect.DeepEqual(held.RawValue, p.RawValue) {
+		held := dm.PointAt(name)
+		if held == nil {
+			t.Fatalf("WritePoint(%q) succeeded on a point the model does not hold", name)
+		}
+		lo := int(inst.Header.StartAddress) - int(srv.BaseAddress()) + held.RegisterOffset
+		hi := lo + held.RegisterCount
+		for k := range after {
+			if (k < lo || k >= hi) && after[k] != before[k] {
+				t.Fatalf("WritePoint(%q, %#v) changed register %d", name, value, int(srv.BaseAddress())+k)
+			}
+		}
+		if !reflect.DeepEqual(held.RawValue, p.RawValue) {
 			t.Fatalf("WritePoint(%q, %#v) reports %#v, the device holds %+v", name, value, p.RawValue, held)
 		}
 	})

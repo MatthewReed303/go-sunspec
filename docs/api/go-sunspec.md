@@ -348,6 +348,14 @@ func (m *DecodedModel) Point(name string) *DecodedPoint
 
 Point returns the first point with the given name in the model: in the top-level group or, failing that, in the nested groups in register order. It returns nil when the model was not decoded or has no such point.
 
+#### func (DecodedModel) PointAt
+
+```go
+func (m *DecodedModel) PointAt(path string) *DecodedPoint
+```
+
+PointAt returns the point a point path names, or nil when the model does not hold it: "W" is a point of the top-level group, "PFWInj.PF" a point of a group that occurs once, "Crv\[2].Pt\[3].V" a point of a repeating group (instances counted from 1). Unlike Point, a name without a dot is looked up in the top-level group only. Since v0.19.0.
+
 #### func (DecodedModel) Values
 
 ```go
@@ -582,7 +590,7 @@ func (d *Device) ReadPoint(ctx context.Context, inst ModelInstance, pointName st
 
 ReadPoint reads a single named point from a model instance.
 
-The whole model is read and decoded, so the point's scale factor is resolved. The top-level group is searched first, then the nested group instances depth first in register order; the first point with a matching (case-sensitive) name wins, so for a point of a repeating group this is the one of the first instance. ReadPoint returns an error wrapping ErrPointNotFound when no decoded point has that name, which includes every point of a model without a schema, and the ReadModel error when the model cannot be read.
+The whole model is read and decoded, so the point's scale factor is resolved. The top-level group is searched first, then the nested group instances depth first in register order; the first point with a matching (case-sensitive) name wins, so for a point of a repeating group this is the one of the first instance. A point path (a name with a dot or a bracket, see DecodedModel.PointAt) names one point of one instance (since v0.19.0). ReadPoint returns an error wrapping ErrPointNotFound when no decoded point has that name, which includes every point of a model without a schema, and the ReadModel error when the model cannot be read.
 
 #### func (Device) WritePoint
 
@@ -590,13 +598,13 @@ The whole model is read and decoded, so the point's scale factor is resolved. Th
 func (d *Device) WritePoint(ctx context.Context, inst ModelInstance, name string, value any) (*DecodedPoint, error)
 ```
 
-WritePoint writes one top-level point of a model instance and returns the point as the device reports it afterwards.
+WritePoint writes one point of a model instance and returns the point as the device reports it afterwards. name is a point of the top-level group or, since v0.19.0, the point path of a point in a group (see DecodedModel.PointAt): "PFWInj.PF", "Crv\[1].Pt\[2].V".
 
 It is the only method of this package that sends a write. It reads the model first, so that the header is checked (ErrModelChanged) and the point's scale factor is the device's current one, and encodes value as EncodeModel does: the engineering value for a scaled point, an enum symbol name, a list of bitfield symbol names, a string, or \[]uint16 with the point's exact registers. Then it writes the point's registers, and only those, with Write Multiple Registers (FC 16), and reads the model again.
 
-A point that is not "RW" in the schema, a count point (of a group at any depth of the model, as EncodeModel sees it), a model without a schema and a Device on input registers fail with ErrPointNotWritable, and a name that is not a point of the top-level group with ErrPointNotFound, before anything is sent. A value the encoder refuses fails with its \*EncodeError. A device that refuses the write returns its Modbus exception (modbus.ErrIllegalDataAddress, say).
+A point that is not "RW" in the schema, a count point (of a group at any depth of the model, as EncodeModel sees it), a model without a schema and a Device on input registers fail with ErrPointNotWritable, and a name that is not a point of the top-level group, a path that names no point of the schema or an instance the device does not hold, with ErrPointNotFound, before anything is sent. A value the encoder refuses fails with its \*EncodeError. A device that refuses the write returns its Modbus exception (modbus.ErrIllegalDataAddress, say).
 
-A point whose schema names a scale factor point is written only when the device reports that scale factor, in the read before the write, as a usable value: implemented and within -10..10. Otherwise the engineering value cannot be converted to the device's registers, and WritePoint fails with ErrPointNotWritable, saying why, before anything is sent. A \[]uint16 value is not scaled and is written as the point's registers whatever the scale factor, and so is a nil value, which sets the point to its not-implemented value; before v0.11.0 every value was then written unscaled. An enum symbol name and a list of bitfield symbol names are raw values, never scaled, and are written whatever the scale factor as well.
+A point whose schema names a scale factor point is written only when the device reports that scale factor (in the point's group instance or an enclosing one, as the decoder looks it up), in the read before the write, as a usable value: implemented and within -10..10. Otherwise the engineering value cannot be converted to the device's registers, and WritePoint fails with ErrPointNotWritable, saying why, before anything is sent. A \[]uint16 value is not scaled and is written as the point's registers whatever the scale factor, and so is a nil value, which sets the point to its not-implemented value; before v0.11.0 every value was then written unscaled. An enum symbol name and a list of bitfield symbol names are raw values, never scaled, and are written whatever the scale factor as well.
 
 When Device.WriteOptions has an Authorize function, it is asked right before the write is sent, and a refusal fails WritePoint with ErrWriteRefused, nothing sent. A client built with AllowedFunctionCodes: ReadFunctionCodes() cannot write: WritePoint then fails with modbus.ErrFunctionCodeNotAllowed. An OnEvent function of Device.WriteOptions receives what happened to the write.
 

@@ -154,8 +154,12 @@ var ErrPointNotWritable = errors.New("sunspec: point not writable")
 p, err := dev.WritePoint(ctx, *dev.ModelByID(123), "WMaxLimPct", 75.0) // percent, as WMaxLimPct_SF scales it
 ```
 
-`WritePoint` writes one point of the top-level group of a model instance and
-returns the point as the device reports it afterwards. It reads the model
+`WritePoint` writes one point of a model instance and returns the point as
+the device reports it afterwards. The point is named by its name, for a point
+of the top-level group, or (since v0.19.0) by its point path, for a point in a
+group: `"PFWInj.PF"` (model 704, a group that occurs once), `"Crv[1].Pt[2].V"`
+(model 705, a point of a repeating group in a repeating group). See
+[Point paths](#point-paths). It reads the model
 first: the header is checked as by `ReadModel` (`ErrModelChanged`), and the
 value is encoded with the device's current scale factor, as `EncodeModel`
 encodes it ([Values by point type](#values-by-point-type)): the engineering
@@ -168,14 +172,16 @@ model again.
 |---|---|
 | Schema access not `RW`, the count point of a group (nested at any depth), a model without a schema or with more registers on the device than the schema describes, a `Device` on input registers | `ErrPointNotWritable` |
 | A value other than `[]uint16`, nil, an enum symbol name or a list of bitfield symbol names for a point whose scale factor point the device does not report as a usable value: not implemented, or outside -10..10 (since v0.11.0) | `ErrPointNotWritable`, with the reason |
-| A name that is not a point of the top-level group | `ErrPointNotFound` |
+| A name that is not a point of the top-level group; a point path that names no point of the schema, a repeating group without its instance, or an instance the device does not hold (since v0.19.0) | `ErrPointNotFound` |
 | A value the encoder refuses | `*EncodeError` (`ErrEncode`, `ErrValueOutOfRange`) |
 | A client built with `AllowedFunctionCodes: ReadFunctionCodes()` | `modbus.ErrFunctionCodeNotAllowed` |
 
 A device that refuses the write returns its Modbus exception
 (`modbus.ErrIllegalDataAddress`, say). The read before and the write are two
 requests: a device that changes the scale factor in between gets the value
-scaled with the old one. Points of repeating groups cannot be written.
+scaled with the old one. A point in a group is scaled by the scale factor
+the decoder resolves for it: in its own group instance first, then in the
+enclosing ones; its write sends that instance's registers of the point only.
 
 A point whose schema names a scale factor point takes an engineering value
 only while the device reports that scale factor as a usable value: without
@@ -311,11 +317,32 @@ type DecodedGroup struct {
 }
 
 func (m *DecodedModel) Point(name string) *DecodedPoint          // first match anywhere, or nil
+func (m *DecodedModel) PointAt(path string) *DecodedPoint        // the point a point path names, or nil (since v0.19.0)
 func (g *DecodedGroup) Point(name string) *DecodedPoint          // own points only
 func (g *DecodedGroup) FindPoint(name string) *DecodedPoint      // own points, then nested, depth first
 func (g *DecodedGroup) GroupsNamed(name string) []*DecodedGroup  // nested instances of one group
 func (g *DecodedGroup) Walk(fn func(*DecodedGroup))              // the group, then everything nested
 ```
+
+#### Point paths
+
+A point path names one point of one group instance: the enclosing groups,
+outermost first, each with its instance number in brackets, counted from 1 as
+`DecodedGroup.Index` counts them, then the point's name, joined by dots.
+
+| Path | Names |
+|---|---|
+| `W` | point `W` of the top-level group |
+| `PFWInj.PF` or `PFWInj[1].PF` | point `PF` of the group `PFWInj`, which occurs once |
+| `Crv[2].Pt[3].V` | point `V` of the third `Pt` of the second `Crv` |
+
+The brackets may be left out only for a group that occurs once (`Count` 1 and
+no `CountPoint`); a repeating group without its instance names no point.
+`PointAt` returns nil for a path that names no point of the model (its schema,
+when it has one, and what was decoded); `ReadPoint` and `WritePoint` return
+`ErrPointNotFound` for it. A name without a dot or a bracket is a point of the
+top-level group for `PointAt` and `WritePoint`; `ReadPoint` keeps looking it
+up as `Point` does.
 
 The registers of a model are consumed in tree order: a group's own points,
 then all instances of its first nested group, then of the second, and so on,

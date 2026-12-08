@@ -143,7 +143,9 @@ func (d *Device) ReadModelByID(ctx context.Context, modelID uint16) (*DecodedMod
 // resolved. The top-level group is searched first, then the nested group
 // instances depth first in register order; the first point with a matching
 // (case-sensitive) name wins, so for a point of a repeating group this is the
-// one of the first instance. ReadPoint returns an error wrapping
+// one of the first instance. A point path (a name with a dot or a bracket,
+// see DecodedModel.PointAt) names one point of one instance (since v0.19.0).
+// ReadPoint returns an error wrapping
 // ErrPointNotFound when no decoded point has that name, which includes every
 // point of a model without a schema, and the ReadModel error when the model
 // cannot be read.
@@ -152,7 +154,11 @@ func (d *Device) ReadPoint(ctx context.Context, inst ModelInstance, pointName st
 	if err != nil {
 		return nil, err
 	}
-	if p := dm.Point(pointName); p != nil {
+	p := dm.Point(pointName)
+	if isPath(pointName) {
+		p = dm.PointAt(pointName)
+	}
+	if p != nil {
 		return p, nil
 	}
 	return nil, fmt.Errorf("%w: point %q in model %d", ErrPointNotFound, pointName, inst.Header.ID)
