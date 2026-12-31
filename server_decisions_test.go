@@ -536,6 +536,7 @@ func TestServerFactKeys(t *testing.T) {
 	if err := client.WriteRegisters(ctx, 1, rw[0], []uint16{33}); err != nil { // 1: applied
 		t.Fatalf("write: %v", err)
 	}
+	settle(t, srv.events)                                                 // the lanes keep no order between them
 	_, _ = client.ReadRegisters(ctx, 1, rw[0], 1, modbus.HoldingRegister) // 2: refused by OnRead
 	_ = client.WriteRegisters(ctx, 1, rw[0]-1, []uint16{1})               // 3: Ro, refused by the Server
 	deadline := time.Now().Add(callbackTimeout)
@@ -587,10 +588,17 @@ func TestServerEvents(t *testing.T) {
 	})
 	client := e2eStart(t, srv)
 	ctx := testCtx(t)
-	_ = client.WriteRegisters(ctx, 1, 40005, []uint16{33})                // Rw: applied
-	_ = client.WriteRegisters(ctx, 1, 40005, []uint16{99})                // refused by OnWrite
-	_ = client.WriteRegisters(ctx, 1, 40004, []uint16{1})                 // Ro: refused by the Server
-	_ = client.WriteRegisters(ctx, 2, 40005, []uint16{1})                 // another unit
+	// Stored writes and requests for another unit are delivered on one
+	// lane and refusals on the other, with no order between them: each
+	// event is awaited before the next request.
+	write := func(unit uint8, addr, v uint16) {
+		_ = client.WriteRegisters(ctx, unit, addr, []uint16{v})
+		settle(t, srv.events)
+	}
+	write(1, 40005, 33)                                                   // Rw: applied
+	write(1, 40005, 99)                                                   // refused by OnWrite
+	write(1, 40004, 1)                                                    // Ro: refused by the Server
+	write(2, 40005, 1)                                                    // another unit
 	_, _ = client.ReadRegisters(ctx, 1, 40012, 3, modbus.HoldingRegister) // refused by OnRead
 	_, _ = client.ReadRegisters(ctx, 1, 40004, 2, modbus.HoldingRegister) // served, not reported
 	_, _ = client.ReadRegisters(ctx, 1, 0, 2, modbus.HoldingRegister)     // outside the map
@@ -645,9 +653,11 @@ func TestServerEventsOfTheServerAlone(t *testing.T) {
 	if _, err := srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 1, Addr: rw[1], IsWrite: true, Args: []uint16{5}}); err != nil {
 		t.Fatal(err)
 	}
+	settle(t, srv.events) // the lanes keep no order between them
 	_, _ = srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 1, Addr: 1, IsWrite: true, Args: []uint16{5}})
 	_, _ = srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 1, Addr: rw[1], IsWrite: true, Args: make([]uint16, 70000)})
 	_, _ = srv.HandleInputRegisters(ctx, &modbus.InputRegistersRequest{UnitID: 1, Addr: rw[1], Quantity: 1})
+	settle(t, srv.events)
 	_, _ = srv.HandleInputRegisters(ctx, &modbus.InputRegistersRequest{UnitID: 9, Addr: rw[1], Quantity: 1})
 	got := ev.settled(t, srv)
 	if len(got) != 5 || got[0].Kind != ServerWriteApplied || got[0].Models[0].Index != 1 || got[0].Points[0].Name != "Rw" ||

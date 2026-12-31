@@ -239,14 +239,16 @@ type ServerOptions struct {
 	// sunspec.ServerOptions. Since v0.13.0.
 	OnRead func(ctx context.Context, r *sunspec.ServerRead) error
 	// OnEvent, when not nil, receives the writes the device stored and the
-	// requests it refused, asynchronously and best-effort since v0.16.0;
-	// see sunspec.ServerOptions. Since v0.13.0.
+	// requests it refused, asynchronously and best-effort since v0.16.0, on
+	// two goroutines whose calls may overlap since v0.21.0; see
+	// sunspec.ServerOptions. Since v0.13.0.
 	OnEvent func(sunspec.ServerEvent)
 	// MaxPendingDecisions bounds the OnWrite and OnRead calls that have not
-	// returned, across every Serve; see sunspec.ServerOptions. Since
+	// returned, across every Serve; zero or negative selects
+	// sunspec.DefaultMaxPendingDecisions; see sunspec.ServerOptions. Since
 	// v0.15.0.
 	MaxPendingDecisions int
-	// EventQueueLength is the length of OnEvent's queue; see
+	// EventQueueLength is the length of each of OnEvent's two queues; see
 	// sunspec.ServerOptions. Since v0.16.0.
 	EventQueueLength int
 }

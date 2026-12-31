@@ -1,9 +1,6 @@
 # go-sunspec Releases
 
-## v0.19.0
-
-**Date:** unreleased
-**Previous release:** v0.18.0
+## Unreleased
 
 Points in groups are written and read by their point path: the DER controls of IEEE 1547 (the power factor settings of model 704, the curves of models 705 to 712) are in groups, and `WritePoint` wrote the top-level group only.
 
@@ -22,6 +19,159 @@ Points in groups are written and read by their point path: the DER controls of I
 - `TestWritePointPath`, `TestWritePointPathRefusals`, `TestWritePointPathGroupOnce`: points of repeating, nested and once-occurring groups written and read back, their neighbours unchanged, every refusal before anything is sent.
 - `TestWritePointPathOfRegistryModels`: model 704 `PFWInj.PF` (scaled by the top-level `PF_SF`) and `PFWInj.Ext`, model 705 `Crv[1].Pt[2].V`.
 - `TestParsePointPath`, `TestPointAt`.
+
+---
+
+## v0.21.0
+
+**Date:** 2026-12-23
+**Previous release:** v0.20.0
+
+The repository follows otfabric/engineering policy 1.11 (was 1.7). `OnEvent` delivers refusals and ordinary events from a queue and a goroutine each, so that ordinary traffic can no longer take the place of a refusal or hold it up, and the `OnWrite` and `OnRead` calls that have not returned are bounded by default. Nothing changes on the wire, except that a request beyond that bound is answered with exception 6. Exported API: additions only.
+
+### Breaking
+
+Behaviour changes in a minor, as remediation of resource-bounding defects (otfabric/engineering ADR-0021, ADR-0022). No option restores the old behaviour: a shared queue would let ordinary traffic drop reports of refusals again, and an unlimited value would bring back the unbounded growth.
+
+- **`ServerOptions.OnEvent` and `WriteOptions.OnEvent` are called from two goroutines.**
+  - Before: one queue of `EventQueueLength` events and one goroutine carried everything. With `OnEvent` slow or blocked, 257 stored writes, or 193 requests for other unit IDs on a shared line, were enough to drop the report of a write `OnWrite` refused.
+  - Now: two lanes, each with a queue of `EventQueueLength` events and a goroutine of its own. The security lane carries the refusals, all but `RefusedUnit`; on a client `WriteFailed`, and `WriteNotSent` for `ErrWriteRefused`, `ErrPointNotWritable`, `ErrModelChanged` and `modbus.ErrFunctionCodeNotAllowed`. The ordinary lane carries `ServerWriteApplied` and `RefusedUnit`; on a client `WriteAcknowledged` and every other `WriteNotSent`.
+  - **Overlap and order.** Each lane still makes one call at a time, in order. A call of one lane may overlap one of the other, and a refusal may be reported before a stored write that preceded it.
+  - **Gap events.** `ServerEventsDropped` and `WriteEventsDropped` tell the drops of the lane they are delivered on, so there can be two.
+  - **The reserve.** A quarter of the ordinary queue stays reserved for `ServerWriteApplied`, against requests for other units; refusals are no longer in that queue. The two queues of a `Server` or `WriteOptions` take twice the memory of the one (92 KiB at the default length).
+  - Who notices: an `OnEvent` that keeps state without a lock, or that relies on the order of refusals and stored writes; a test that checks that order.
+- **`MaxPendingDecisions` zero or negative is 10, not unlimited** (`DefaultMaxPendingDecisions`; also in `devicefile.ServerOptions`).
+  - Before: no bound. Each `Serve` builds a go-modbus server with a `MaxClients` budget of its own, so an `OnWrite` that ignores its context left more calls behind with each `Serve`: with `MaxClients: 1`, three calls after three `Serve`. On `udp://`, 16 such calls held every goroutine of the server.
+  - Now: with 10 `OnWrite` and `OnRead` calls running, a request that needs a decision is refused at once with exception 6 (`modbus.ErrServerDeviceBusy`, `RefusedBusy`).
+  - Why 10: it is go-modbus's default `MaxClients`, and a connection has one request decided at a time, so on a transport with connections one server with that default is never refused a decision while no abandoned one runs. It is below the 16 requests a go-modbus datagram server serves at once, so decisions cannot hold all of them; an 11th decision at the same time is refused there, whichever clients the others are for.
+  - One budget for reads, writes and all clients: one peer can use all of it. `MaxClientsPerHost` limits one source on transports with connections (LIMITATIONS.md).
+  - Who notices: an application whose decisions take long and that sets `MaxClients` above 10, runs several go-modbus servers on one `Server`, or serves datagrams and has more than 10 decisions running at once, from any number of clients; and one with 10 decisions that never return, which gets exception 6 where it accepted more.
+- **Migration.**
+
+  ```go
+  // Before: safe, because OnEvent was called one event at a time.
+  var refused, stored int
+  opts := &sunspec.ServerOptions{OnEvent: func(e sunspec.ServerEvent) {
+      if e.Kind == sunspec.ServerWriteApplied { stored++ } else { refused++ }
+      forward(e) // may block
+  }}
+
+  // Now: protect what both lanes use, for the update only. A lock held
+  // while OnEvent blocks joins the lanes again: a stored write that waits
+  // in forward would hold up every refusal. ConnectionID and RequestSeq
+  // order the events of a connection.
+  var mu sync.Mutex
+  opts := &sunspec.ServerOptions{
+      OnEvent: func(e sunspec.ServerEvent) {
+          mu.Lock()
+          if e.Kind == sunspec.ServerWriteApplied { stored++ } else { refused++ }
+          mu.Unlock()
+          forward(e) // may block; called by both lanes, so safe for concurrent use
+      },
+      // A go-modbus server with MaxClients 64 whose decisions can take long:
+      MaxPendingDecisions: 64,
+  }
+  // Refusals lost, apart from everything lost:
+  st := srv.EventStats() // st.SecurityDropped, st.Dropped
+  ```
+
+- **Consumers.** sunspecctl, sunspec-explorer and sunspec-interop were searched in their local checkouts on 2026-12-23. None sets `OnEvent` or `MaxPendingDecisions` or uses `Device.WriteOptions`. sunspecctl's `serve` sets an `OnWrite` that returns at once and lets one write in at a time. None needs a change.
+
+### Added
+
+- `EventStats.SecurityDropped`: the events the security lane dropped, which are in `Dropped` too. `EventStats.SecurityDelivering`: a call of the security lane is running.
+- `DefaultMaxPendingDecisions` (10).
+
+### Changed
+
+- The policy pin is 1.11: `.otfabric/policy.yaml`, AGENTS.md, and the docs check of `docs.yml` at engineering v1.11.2.
+
+### Documentation
+
+- **`OnWrite` and `OnRead` on transports without connections.** Their contract (doc comments, API.md, SECURITY.md) said that the requests of other connections are served while a decision runs. That holds for `tcp`, `tcp+tls`, `rtuovertcp` and `asciiovertcp`. Since go-modbus v1.35.0 `Serve` also accepts `udp` and `rtuoverudp`, whose 16 goroutines serve every client, and since v1.34.0 serial lines, which have one. The contract now says what a decision holds on each, and that a `runtime.Goexit` in it closes nothing on datagram and serial servers: the request stays unanswered and the next is served.
+- **OBSERVABILITY.md, Security-event capacity:** admission, saturation, delivery and shutdown of both lanes.
+- **LIMITATIONS.md, Inherited from go-modbus:** the go-modbus findings MB-3, MB-4 and MB-7 are closed; what remains is listed. TESTING.md no longer says that row C11 is not met, and INTEROPERABILITY.md names the go-modbus version in go.mod.
+
+### Tests
+
+- New, each failing with the behaviour of v0.20.0: `TestServerRefusalPastOrdinaryFlood`, `TestWritePointRefusalPastAcknowledgedFlood`, `TestC11DefaultBoundAcrossServes`, `TestC01DatagramDecisionsLeaveRoom`.
+- New: `TestServerOtherUnitsLeaveTheReserve`, `TestWriteEventSecurityRelevant`, `TestC11AbandonedDecisionLeavesOnlyItsGoroutine`.
+- Rewritten, because they asserted the shared queue: `TestServerEventFlood` (refusals and stored writes in one queue, with the reserve against refusals) and `TestC01ServerObserverBlocks` (the order and the drops of both kinds behind one blocked call). Both now fail with the shared queue.
+- Changed to wait for an event before the next request, because the lanes keep no order between them; what they assert is unchanged: `TestServerEvents`, `TestServerEventsOfTheServerAlone`, `TestServerFactKeys`, `TestWritePointEvents`.
+
+---
+
+## v0.20.0
+
+**Date:** 2026-12-12
+**Previous release:** v0.19.0
+
+Built on go-modbus v1.35.0 (was v1.34.1). go-sunspec's code is unchanged and its tests pass with the race detector. The exported API is unchanged. `Serve` passes the caller's `ServerConfig` to go-modbus as it is, so the server framings go-modbus v1.35.0 adds, and its changes to the `rtu://` server, reach the servers `Serve` builds: this is a minor, see Breaking, and go-modbus RELEASE.md v1.35.0 with its [upgrading notes](https://github.com/otfabric/go-modbus/blob/main/docs/upgrading.md). The go-modbus client is unchanged in that release.
+
+### Breaking
+
+- **The `rtu://` server that `Serve` builds** (go-modbus v1.35.0, relative to v1.34.x):
+  - **2 stop bits without parity.** Before: with `StopBits` 0 the port kept its default, 1 (8N1). Now: 8N2 without parity, 8x1 with it, as MODBUS over Serial Line V1.02 section 2.5.1 requires. Restore: `StopBits: 1`.
+  - **`PDUTap` is called** for each request (a broadcast with a nil `Response`). Restore: a tap skips the exchanges whose `ClientAddr` is the device path.
+  - **A `ConnectionID` per `Start`** instead of 0.
+  - **Reserved and vendor Diagnostics (FC08) sub-functions end at the line's silence**, so a request longer than 8 bytes is read whole instead of being dropped.
+  - **`ProtocolViolation.Closed` is false**, as a serial line closes nothing.
+  - Who notices: an application that serves SunSpec over `rtu://` through `Serve`, in particular one on an 8N1 line without parity that relied on the port's default stop bits.
+
+### Added
+
+- **`Serve` accepts the server framings of go-modbus v1.35.0:** `ascii://` (one slave on a serial line), `udp://`, `rtuovertcp://`, `rtuoverudp://` and `asciiovertcp://`. Up to v0.19.0 `Serve` returned go-modbus's configuration error for each (unsupported scheme). go-modbus checks `ServerConfig.UnitIDs` per scheme: required on `ascii://`, refused on `tcp://`, `tcp+tls://` and `udp://`. On the serial framings set it to the device's unit ID, or set `ServerOptions.SilentToOtherUnits`, so that requests for other units are not answered. A `udp://` or `rtuoverudp://` server does not authenticate the source of a datagram (go-modbus SECURITY.md). The `Serve` doc, API.md and the README list the schemes; SECURITY.md says that a datagram's source address can be forged.
+
+### Changed
+
+- go-modbus v1.34.1 → v1.35.0 in go.mod. The README states the requirement.
+
+### Tests
+
+- `TestServerServeNetworkFramings`: a go-modbus client discovers the device over `udp://`, `rtuoverudp://`, `rtuovertcp://` and `asciiovertcp://` on loopback, the RTU and ASCII framings with `UnitIDs`. At go-modbus v1.34.1 it fails: `Serve` returned a `ConfigurationError` for `URL`.
+- `TestServerServeUnitIDsChecked`: `Serve` returns go-modbus's `ConfigurationError` for `UnitIDs` on `ascii://` without them and on `udp://` with them.
+
+---
+
+## v0.19.0
+
+**Date:** 2026-12-12
+**Previous release:** v0.18.1
+
+Built on go-modbus v1.34.1 (was v1.33.0; v1.34.1 changes only the modbus-cli binaries). go-sunspec's code is unchanged and its tests pass with the race detector. The exported API is unchanged. go-sunspec now requires go-modbus v1.34.1, so the behaviour changes of v1.34.0 reach the servers that `Serve` builds from the caller's `ServerConfig`, and the clients that go-sunspec's users build: this is a minor, see Breaking, and go-modbus RELEASE.md v1.34.0 with its [upgrading notes](https://github.com/otfabric/go-modbus/blob/main/docs/upgrading.md).
+
+### Breaking
+
+- **The accept loop of the servers `Serve` builds.**
+  - Before: one goroutine wrote the warning of a refused connection or a failed `Accept` to the `ServerConfig.Logger` and then made its report to the `ServerConfig.Metrics`, and 64 events shared one queue.
+  - Now: the reports and the warnings are delivered by two goroutines of go-modbus, in no fixed order between them, each with 64 places. The line that counted the dropped events is replaced by one line for dropped log entries and one for dropped reports.
+  - Who notices: a caller of `Serve` whose `Logger` and `Metrics` join a refusal's warning to its report by their order, or whose alerting matches the old line. `Serve` itself sets neither.
+- **Clients.** A `modbus.Client` that reads or writes through go-sunspec belongs to the application, and so does its configuration. With go-modbus v1.34.0 the goroutine that delivers `ClientConnectionMetrics` events no longer logs, and a request's `TLSHandshakeMetrics` and `ResponseAnomalyMetrics` reports have 64 places of their own; their losses are counted in `ClientInfo.SecurityEventsDropped`. Who notices: nobody whose `Logger` returns at once.
+
+### Added
+
+- **`Serve` serves an `rtu://` URL.** go-modbus v1.34.0 serves one slave on a serial line (`rtu:///dev/ttyUSB0`, with the line settings of the `ServerConfig`), and `Serve` passes the URL through. Up to v0.18.1 `Serve` returned go-modbus's configuration error for it (unsupported scheme). On a line shared with other devices, set `ServerOptions.SilentToOtherUnits`, so that requests for other unit IDs are not answered. The `Serve` doc, API.md and the README say so.
+
+### Changed
+
+- go-modbus v1.33.0 → v1.34.1 in go.mod. The README states the requirement.
+
+### Tests
+
+- `TestServerServeRTUURLOpensTheSerialPort`: `Serve` with an `rtu://` URL of a port that does not exist fails opening the port, not with a `ConfigurationError`. At go-modbus v1.33.0 it fails: `Serve` returned a `ConfigurationError` for `URL`.
+
+---
+
+## v0.18.1
+
+**Date:** 2026-12-12
+**Previous release:** v0.18.0
+
+No library code changes.
+
+### Changed
+
+- Built on go-serial v0.7.0 (was v0.5.0), which go-modbus's serial transports use (go-serial RELEASE.md, v0.6.0 and v0.7.0). Both go-serial releases are additive, and a port opened with go-serial's defaults behaves as before. go-modbus is unchanged.
 
 ---
 

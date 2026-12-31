@@ -191,12 +191,14 @@ func TestWritePointEvents(t *testing.T) {
 	if p, err := dev.WritePoint(ctx, ctl, "Rw", 33); err != nil || p.RawValue != uint16(33) {
 		t.Fatalf("acknowledged write: %v, %v", p, err)
 	}
+	settle(t, wo(dev).lanes()) // the lanes keep no order between them
 	if _, err := dev.WritePoint(ctx, ctl, "Rw", 99); !errors.Is(err, modbus.ErrIllegalDataValue) {
 		t.Fatalf("write the device refuses: %v", err)
 	}
 	if _, err := dev.WritePoint(ctx, ctl, "Ro", 1); !errors.Is(err, ErrPointNotWritable) {
 		t.Fatalf("read-only point: %v", err)
 	}
+	settle(t, wo(dev).lanes())
 	if _, err := dev.WritePoint(ctx, ctl, "Nope", 1); !errors.Is(err, ErrPointNotFound) {
 		t.Fatalf("unknown point: %v", err)
 	}

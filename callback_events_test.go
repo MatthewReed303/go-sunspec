@@ -137,8 +137,9 @@ func TestC08ServerObserverFailsAfterCommit(t *testing.T) {
 }
 
 // C1 and C11 (SUNS-2): while OnEvent blocks, two clients' reads and
-// writes, stored and refused, are answered; the events behind the blocked
-// one are queued up to EventQueueLength and the rest dropped and counted.
+// writes, stored and refused, are answered; the stored writes behind the
+// blocked one are queued up to EventQueueLength and the rest dropped and
+// counted, and the refusals are delivered past it (since v0.21.0).
 // Serve then stops within its bound, without an error: the only goroutine
 // left is the blocked observer's, which EventStats reports. Once it
 // returns, the observer gets what was queued and then the gap, with the
@@ -157,7 +158,7 @@ func TestC01ServerObserverBlocks(t *testing.T) {
 	var first atomic.Bool
 	got := &sink[ServerEvent]{}
 	srv, rw := twoCtlServer(t, &ServerOptions{
-		EventQueueLength: 4, // one reserved
+		EventQueueLength: 4,
 		OnEvent: func(e ServerEvent) {
 			if first.CompareAndSwap(false, true) {
 				entered <- struct{}{}
@@ -187,13 +188,38 @@ func TestC01ServerObserverBlocks(t *testing.T) {
 			}
 		}
 	}
-	// 40 events behind the blocked one: 4 queued (refusals may take 3
-	// places, and the next stored write takes the reserved one), 36
-	// dropped.
-	st := srv.EventStats()
-	if st.Queued != 4 || st.Dropped != 36 || !st.Delivering || st.Delivered != 0 {
-		t.Fatalf("stats %+v with OnEvent blocked, want 4 queued and 36 dropped", st)
+	// The first write blocks the ordinary lane: of the 20 stored writes
+	// behind it 4 are queued and 16 dropped. The security lane goes on: the
+	// 20 refusals are delivered, or dropped when they came faster than that.
+	settleSecurity := func() EventStats {
+		deadline := time.Now().Add(callbackTimeout)
+		for !srv.events.security.idle() {
+			if time.Now().After(deadline) {
+				t.Fatalf("refusals not delivered with OnEvent blocked on a stored write: %+v", srv.EventStats())
+			}
+			time.Sleep(time.Millisecond) // polling a condition with a deadline
+		}
+		return srv.EventStats()
 	}
+	st := settleSecurity()
+	if st.Queued != 4 || st.DroppedWrites != 16 || st.Dropped != 16+st.SecurityDropped || !st.Delivering || st.SecurityDelivering {
+		t.Fatalf("stats %+v with OnEvent blocked, want 4 queued and 16 stored writes dropped", st)
+	}
+	refusals := uint64(0)
+	for _, e := range got.all() {
+		switch e.Kind {
+		case ServerReadRefused:
+			refusals++
+		case ServerEventsDropped:
+			refusals += e.Dropped.ReadRefused
+		default:
+			t.Fatalf("event %+v delivered past the blocked one", e)
+		}
+	}
+	if refusals != 20 {
+		t.Errorf("%d refusals delivered or told as dropped, want 20", refusals)
+	}
+	atRelease := len(got.all())
 	_ = a.Close()
 	_ = b.Close()
 	stop()
@@ -204,25 +230,21 @@ func TestC01ServerObserverBlocks(t *testing.T) {
 
 	letGo()
 	settle(t, srv.events)
-	// In order: the blocked write, a's write and refused read, b's write
-	// (the refusal behind it dropped, the gap riding on what was queued
-	// next), a's second write in the reserved place, and the gap of the
+	// In order: the blocked write, the four queued, and the gap of the
 	// rest, told once the queue was empty.
-	evs := got.all()
+	evs := got.all()[atRelease:]
 	kinds := make([]ServerEventKind, len(evs))
 	for i, e := range evs {
 		kinds[i] = e.Kind
 	}
-	wantKinds := []ServerEventKind{ServerWriteApplied, ServerWriteApplied, ServerReadRefused, ServerWriteApplied,
-		ServerEventsDropped, ServerWriteApplied, ServerEventsDropped}
+	wantKinds := []ServerEventKind{ServerWriteApplied, ServerWriteApplied, ServerWriteApplied, ServerWriteApplied, ServerWriteApplied, ServerEventsDropped}
 	if !slices.Equal(kinds, wantKinds) {
 		t.Fatalf("events after the release %v, want %v", kinds, wantKinds)
 	}
-	if evs[4].Dropped != (ServerDrops{ReadRefused: 1}) || evs[6].Dropped != (ServerDrops{WriteApplied: 17, ReadRefused: 18}) ||
-		st.DroppedWrites != 17 {
-		t.Errorf("gaps %+v and %+v, DroppedWrites %d; want 1 read, then 17 writes and 18 reads", evs[4].Dropped, evs[6].Dropped, st.DroppedWrites)
+	if evs[5].Dropped != (ServerDrops{WriteApplied: 16}) {
+		t.Errorf("gap %+v, want 16 writes", evs[5].Dropped)
 	}
-	if st := srv.EventStats(); st.Delivered != 7 || st.Queued != 0 || st.Delivering {
+	if st := srv.EventStats(); st.Queued != 0 || st.Delivering {
 		t.Errorf("stats after the release %+v", st)
 	}
 	leaks()
@@ -315,7 +337,7 @@ func TestC08WritePointObserverFails(t *testing.T) {
 					t.Fatalf("served Rw = %v, want %d", got, v)
 				}
 			}
-			settle(t, wo(dev).lane())
+			settle(t, wo(dev).lanes())
 			if st := wo(dev).EventStats(); st.Failed != 2 || st.Delivered != 0 {
 				t.Errorf("stats %+v, want 2 failed calls", st)
 			}
@@ -371,9 +393,9 @@ func TestC01WritePointObserverBlocks(t *testing.T) {
 	}
 	onlyObserverLeft(t, before, "TestC01WritePointObserverBlocks.func")
 	letGo()
-	settle(t, wo(dev).lane())
+	settle(t, wo(dev).lanes())
 	write(7)
-	settle(t, wo(dev).lane())
+	settle(t, wo(dev).lanes())
 	evs := got.all()
 	var regs []uint16
 	for _, e := range evs {
@@ -388,6 +410,55 @@ func TestC01WritePointObserverBlocks(t *testing.T) {
 			t.Errorf("kind %d is named %q", k, k)
 		}
 	}
+}
+
+// OBS-R03, client side: with OnEvent blocked on an acknowledged write and
+// the ordinary queue overflowing, a write Authorize refuses is reported at
+// once, and the losses are counted as ordinary ones only. Up to v0.20.0
+// both shared one queue: the refusal was dropped.
+func TestWritePointRefusalPastAcknowledgedFlood(t *testing.T) {
+	dev, _, _ := countingCtl(t)
+	ctl := dev.Discovery.Models[0]
+	entered := make(chan struct{}, 1)
+	refused := make(chan WriteEvent, 1)
+	release, letGo := gate(t)
+	wo(dev).EventQueueLength = 2
+	wo(dev).Authorize = func(_ context.Context, w *PointWrite) error {
+		if w.Value == uint16(99) {
+			return errors.New("not this value")
+		}
+		return nil
+	}
+	wo(dev).OnEvent = func(e WriteEvent) {
+		if e.Kind == WriteNotSent {
+			refused <- e
+			return
+		}
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+	}
+	for v := range uint16(6) {
+		if _, err := dev.WritePoint(testCtx(t), ctl, "Rw", v+1); err != nil {
+			t.Fatal(err)
+		}
+		if v == 0 {
+			recv(t, entered, "OnEvent")
+		}
+	}
+	if _, err := dev.WritePoint(testCtx(t), ctl, "Rw", uint16(99)); !errors.Is(err, ErrWriteRefused) {
+		t.Fatalf("refused write: %v", err)
+	}
+	if e := recv(t, refused, "the report of the refusal while OnEvent blocks"); !errors.Is(e.Err, ErrWriteRefused) {
+		t.Errorf("event %+v, want the refusal", e)
+	}
+	if st := wo(dev).EventStats(); st.Dropped != 3 || st.DroppedWrites != 3 || st.SecurityDropped != 0 || st.Queued != 2 {
+		t.Errorf("stats %+v, want 2 queued and 3 acknowledged writes dropped", st)
+	}
+	letGo()
+	settle(t, wo(dev).lanes())
 }
 
 // C2 and C3, client side: WriteOptions.OnEvent calls the Device that
@@ -422,7 +493,7 @@ func TestC02WritePointObserverReenters(t *testing.T) {
 	if err := recv(t, done, "the reentrant OnEvent"); err != nil {
 		t.Fatalf("OnEvent calling the Device: %v", err)
 	}
-	settle(t, wo(dev).lane())
+	settle(t, wo(dev).lanes())
 	if evs := got.all(); len(evs) != 2 || evs[1].Registers[0] != 34 {
 		t.Errorf("events %+v, want the write and then OnEvent's own", evs)
 	}

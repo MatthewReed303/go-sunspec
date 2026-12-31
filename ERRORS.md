@@ -143,8 +143,9 @@ A `Server` reports problems to Modbus clients as exceptions, not as Go errors:
 | Write whose model changed while `ServerOptions.OnWrite` ran (another client write, an update) | 4, server device failure; nothing changes (since v0.11.0). The client may send the write again |
 | Read refused by `ServerOptions.OnRead` | The error it returned; server device failure (4) when that is not a Modbus exception; no register is returned (since v0.13.0) |
 | `ServerOptions.OnWrite` or `OnRead` allows after the server stopped or the connection was closed (`modbus.DecisionEnded`), or, called directly, after a context that is not go-modbus's was cancelled while it ran | 4, server device failure, which go-modbus does not send after a stop or a close; nothing changes (since v0.13.0; before, a late `OnWrite` allow took effect). A client that left does not end a decision (since v0.14.0; v0.13.0 refused it too) |
+| Read or write that needs a decision while `ServerOptions.MaxPendingDecisions` (10 by default since v0.21.0) `OnWrite` and `OnRead` calls run | 6, server device busy; neither is asked, nothing changes (since v0.15.0). The client may send it again |
 | `ServerOptions.OnWrite` or `OnRead` panics, behind a go-modbus server | 4, server device failure (go-modbus recovers it and logs it); nothing changes |
-| `ServerOptions.OnWrite` or `OnRead` calls `runtime.Goexit`, behind a go-modbus server | No answer: go-modbus v1.24.0 closes the connection and frees its slot; nothing changes |
+| `ServerOptions.OnWrite` or `OnRead` calls `runtime.Goexit`, behind a go-modbus server | No answer. With connections go-modbus (since v1.24.0) closes the connection and frees its slot; on datagram and serial servers nothing is closed, and the next request is served. Nothing changes |
 
 Each of these refusals, and each write stored, is reported to `ServerOptions.OnEvent` with a `ServerRefusal` that says which row it is (since v0.13.0), best-effort: a full queue drops the report and counts it (since v0.16.0, [API.md](API.md#events)).
 

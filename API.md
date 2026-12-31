@@ -241,11 +241,17 @@ write not sent and why (`WriteNotSent`), acknowledged by the device
 (`WriteFailed`: an exception, or a transport error after which it is not known
 whether the device applied it). Since v0.16.0 it is delivered asynchronously
 and best-effort, as `ServerOptions.OnEvent` is ([Events](#events)):
-`WritePoint` queues the event as it returns and never waits for `OnEvent`; one
-goroutine delivers the events of every `Device` that shares the
-`WriteOptions`, in order; a full queue (`WriteOptions.EventQueueLength`,
-default `DefaultEventQueueLength`) drops and counts (`WriteOptions.EventStats`),
-and the next event is then a `WriteEventsDropped` with the count of each kind.
+`WritePoint` queues the event as it returns and never waits for `OnEvent`.
+Since v0.21.0 two lanes, each with a queue and a goroutine of its own, deliver
+the events of every `Device` that shares the `WriteOptions`. The security lane
+carries `WriteFailed`, and `WriteNotSent` for a write that was refused
+(`ErrWriteRefused`, `ErrPointNotWritable`, `modbus.ErrFunctionCodeNotAllowed`)
+or whose device no longer has the model (`ErrModelChanged`); the ordinary lane
+`WriteAcknowledged` and every other `WriteNotSent`. Each lane is in order; the
+calls of the two may overlap. A full queue (`WriteOptions.EventQueueLength` each,
+default `DefaultEventQueueLength`) drops and counts (`WriteOptions.EventStats`,
+`SecurityDropped` for the security lane), and the next event of that lane is then
+a `WriteEventsDropped` with the count of each kind.
 `OnEvent` may block, panic, call `runtime.Goexit` or call `WritePoint`: none of
 it changes what `WritePoint` returns, which is the record of the write. Before
 v0.16.0 it ran on the caller's goroutine just before `WritePoint` returned,
@@ -481,7 +487,7 @@ type ServerOptions struct {
     BaseAddress uint16         // address of the "SunS" marker; zero value is address 0
     RegType     modbus.RegType // HoldingRegister (default) or InputRegister
     OnWrite     func(ctx context.Context, w *ServerWrite) error
-    MaxPendingDecisions int    // OnWrite and OnRead calls not yet returned, across Serve calls; 0: no bound (since v0.15.0)
+    MaxPendingDecisions int    // OnWrite and OnRead calls not yet returned, across Serve calls; 0: DefaultMaxPendingDecisions, 10 (since v0.15.0)
 }
 
 func NewServer(opts *ServerOptions, models ...ServerModel) (*Server, error)
@@ -570,14 +576,14 @@ with the `Server` locked and must not call its methods.
 
 | Question | Answer |
 |---|---|
-| Which goroutine | The go-modbus goroutine that serves the client's connection. Requests of other connections, reads and writes, are served while `OnWrite` runs; the next request of the same connection waits. Writes on different connections call `OnWrite` at the same time: an `OnWrite` that keeps state of its own protects it (before v0.11.0 the `Server`'s lock made the calls take turns) |
-| May it block | Yes. `ctx` is the connection's context: go-modbus cancels it when the connection ends or the server shuts down, and `context.Cause(ctx)` says which (`modbus.ErrConnectionEnded`, `modbus.ErrServerStopped`, `modbus.ErrConnectionClosed`; go-modbus v1.25.0) |
+| Which goroutine | The go-modbus goroutine that serves the request; what waits for it depends on the transport. **With connections** (`tcp`, `tcp+tls`, `rtuovertcp`, `asciiovertcp`): the connection's own. Requests of other connections, reads and writes, are served while `OnWrite` runs; the next request of the same connection waits. **Datagrams** (`udp`, `rtuoverudp`): one of 16 goroutines that serve the requests of every client. Each running decision holds one, and with all of them held no request is served: `MaxPendingDecisions`, 10 by default, leaves some free, so keep it below 16. **A serial line** (`rtu`, `ascii`): the line's only one. No request is served while `OnWrite` runs, so it must return at once. Except on a serial line, writes call `OnWrite` at the same time: an `OnWrite` that keeps state of its own protects it (before v0.11.0 the `Server`'s lock made the calls take turns) |
+| May it block | With the effect of the row above. `ctx` is the connection's context: go-modbus cancels it when the connection ends or the server shuts down, and `context.Cause(ctx)` says which (`modbus.ErrConnectionEnded`, `modbus.ErrServerStopped`, `modbus.ErrConnectionClosed`; go-modbus v1.25.0). Datagram and serial servers have no connections: there only the server's stop cancels it. It has no deadline |
 | Which `Server` methods may it call | All of them. `UnitID`, `BaseAddress`, `RegType` and `Models` never wait; `Model` returns the model as it is before the write. An update of the model being written (`SetPoint`, `SetValues`, `Update`, `SetRegisters`) makes the write fail, see the next row |
 | When does the write take effect | When `OnWrite` returns nil and the model has not changed since the write was checked. When another client write or an update changed that model in between, the write is refused with `modbus.ErrServerDeviceFailure` (exception 4) and nothing changes: `OnWrite` may then have seen a write that did not take effect. Changes of other models do not matter |
 | May it change the `ServerWrite` | Yes, to no effect: `Registers`, `Points` and `Model` (its `RawRegisters` included) are copies that belong to `OnWrite`. What is stored is what the client wrote |
-| What a panic or `runtime.Goexit` does | Behind a go-modbus server (`Serve`, `modbus.NewServer`), go-modbus recovers a panic, logs it with its stack at error level and answers exception 4; after a `runtime.Goexit` go-modbus v1.24.0 closes the connection and frees its slot. The write does not take effect, it is reported to `OnEvent` as `RefusedDecisionFailed`, and the `Server` keeps serving. A direct caller of `HandleHoldingRegisters` gets the panic |
-| What the client holds meanwhile | Its connection, its go-modbus `MaxClients` slot and per-host count, and the requests it sent after this one, which wait |
-| At capacity, and across `Serve` calls | Each `OnWrite` and `OnRead` call counts in `Server.PendingDecisions()` until it returns, also when the `Serve` that started it has returned and a new one runs. With `ServerOptions.MaxPendingDecisions` calls running, a request that needs a decision is refused without asking: `modbus.ErrServerDeviceBusy` (exception 6), `RefusedBusy`. Zero, the default, sets no bound; go-modbus's `MaxClients` then bounds one go-modbus server's connections only, and each `Serve` builds a new one. Since v0.15.0 |
+| What a panic or `runtime.Goexit` does | Behind a go-modbus server (`Serve`, `modbus.NewServer`), go-modbus recovers a panic, logs it with its stack at error level and answers exception 4; a `runtime.Goexit` leaves the request unanswered: with connections go-modbus (since v1.24.0) closes the connection and frees its slot; on datagram and serial servers nothing is closed, and the next request is served. The write does not take effect, it is reported to `OnEvent` as `RefusedDecisionFailed`, and the `Server` keeps serving. A direct caller of `HandleHoldingRegisters` gets the panic |
+| What the client holds meanwhile | On a transport with connections, its connection, its go-modbus `MaxClients` slot and per-host count, and the requests it sent after this one, which wait |
+| At capacity, and across `Serve` calls | Each `OnWrite` and `OnRead` call counts in `Server.PendingDecisions()` until it returns, also when the `Serve` that started it has returned and a new one runs. With `ServerOptions.MaxPendingDecisions` calls running, a request that needs a decision is refused without asking: `modbus.ErrServerDeviceBusy` (exception 6), `RefusedBusy`. Zero or negative selects `DefaultMaxPendingDecisions`, 10, which is go-modbus's default `MaxClients` (since v0.21.0; before, no bound); there is no unlimited value. With a larger `MaxClients`, or several go-modbus servers on one `Server`, set it to the sum of their `MaxClients` if a decision can take long; datagram servers have no `MaxClients`, and refuse the 11th decision at the same time. Reads and writes share the bound, and one peer can use all of it ([LIMITATIONS.md](LIMITATIONS.md#serving)). Since v0.15.0 |
 | What ends a pending decision | What ends go-modbus's own decisions (`ServerConfig.Authorizer`): the server's stop (`Shutdown`, `Stop`, the end of `Serve`'s context) and `modbus.Server.CloseConnection` of the connection. An `OnWrite` that returns nil after either, also when its client had left before, has refused: exception 4, nothing changes, `RefusedDecisionEnded` (since v0.13.0; before, the write took effect). The `Server` asks `modbus.DecisionEnded(ctx)` when the decision returns. A client that disconnects does not end a decision: a write go-modbus read from it is decided and, allowed, stored, as go-modbus serves it (since v0.14.0; v0.13.0 refused a write whose client left while `OnWrite` ran, as it could not tell the events apart). Called directly with a context that is not go-modbus's, a decision ends when that context is cancelled while `OnWrite` runs (unless its cause matches `modbus.ErrConnectionEnded`); one already done when `OnWrite` was called stands |
 | Kind | Supplemental: it runs after the `Server`'s checks (and after go-modbus's `Authorizer`) and can only refuse |
 | What it grants | One write; the next one is asked again |
@@ -633,17 +639,26 @@ carry them too, so a decision can be recorded with its key. Before v0.14.0 an
 event was joined by the client's address and the order of the connection's
 requests. Neither is a metric label.
 
-Delivery is asynchronous and best-effort (since v0.16.0):
+Delivery is asynchronous and best-effort (since v0.16.0), on two lanes, each with
+a queue and a goroutine of its own (since v0.21.0; before, all events shared
+one):
+
+Refusals are security events; allowed decisions are ordinary.
+
+| Lane | Events |
+|---|---|
+| security | `ServerWriteRefused` and `ServerReadRefused`, for every refusal but `RefusedUnit` |
+| ordinary | `ServerWriteApplied`, and refusals for `RefusedUnit`: requests for another device, which on a shared line are every frame another slave is polled with |
 
 | Question | Answer |
 |---|---|
-| Which goroutine | One goroutine of the `Server`'s own, which exists only while events are queued: an idle `Server` holds none. The goroutine that serves the request queues the event once the outcome is decided, before go-modbus writes the answer, and goes on: it never waits for `OnEvent` |
-| Do calls overlap | No. One call at a time, in the order the events were queued |
-| How much is queued | `ServerOptions.EventQueueLength` events (`DefaultEventQueueLength`, 256, when zero or negative). There is no synchronous delivery. The default holds, for go-modbus's default of 10 clients, 25 reported requests each while `OnEvent` is held up, which covers a poller or controller that waits for each answer; the queue itself takes 184 bytes per place on 64-bit platforms (46 KiB), and each queued event its models and points. Size it to the bursts `OnEvent` must absorb, and watch `Dropped`: no length guarantees that an observer that usually keeps up never misses an event |
-| At capacity | The event is dropped and counted in `Server.EventStats()` (`Dropped`; `DroppedWrites` for `ServerWriteApplied`). The next event `OnEvent` receives is a `ServerEventsDropped` whose `Dropped` gives the count of each kind, in the place of what was dropped: after the events queued before, before the first one queued after; drops after the last event queued are told once the queue is empty |
-| The reserve | A quarter of the queue is kept for `ServerWriteApplied`: refusals, which any client can cause, cannot take it, so a flood of refused requests does not crowd out the report of a stored write. A flood of writes that are stored can overflow it; `DroppedWrites` counts that |
-| May it block | Yes. Requests are served and answered, `Serve` returns within its bound, and events are queued and then dropped. The blocked goroutine is not replaced; after `Serve` returns it is the only one left, and `EventStats().Delivering` reports it |
-| Which `Server` methods may it call | All of them, `HandleHoldingRegisters` included (the event of that request is queued behind it); it may also end `Serve` |
+| Which goroutine | The lane's, one of two of the `Server`'s own, which exists only while events are queued: an idle `Server` holds none. The goroutine that serves the request queues the event once the outcome is decided, before go-modbus writes the answer, and goes on: it never waits for `OnEvent` |
+| Do calls overlap | Those of one lane do not: one call at a time, in the order its events were queued. A call of one lane may overlap one of the other, and there is no order between them (since v0.21.0): protect state both use, with a lock held for the change of that state only (a lock or channel that `OnEvent` holds while it blocks joins the lanes again), and order events by `ConnectionID` and `RequestSeq` |
+| How much is queued | `ServerOptions.EventQueueLength` events on each lane (`DefaultEventQueueLength`, 256, when zero or negative). There is no synchronous delivery. The default holds, for go-modbus's default of 10 clients, 25 reported requests each while `OnEvent` is held up, which covers a poller or controller that waits for each answer; each queue takes 184 bytes per place on 64-bit platforms (46 KiB, 92 KiB for both), and each queued event its models and points. Size it to the bursts `OnEvent` must absorb, and watch `Dropped`: no length guarantees that an observer that usually keeps up never misses an event |
+| At capacity | The event is dropped and counted in `Server.EventStats()` (`Dropped`; `SecurityDropped` for those of the security lane, `DroppedWrites` for `ServerWriteApplied`). The next event `OnEvent` receives on that lane is a `ServerEventsDropped` whose `Dropped` gives the count of each kind, in the place of what was dropped (its `ReadRefused` and `WriteRefused` do not say which lane lost them; `SecurityDropped` does): after the events queued before, before the first one queued after; drops after the last event queued are told once the queue is empty |
+| What cannot crowd out what | Neither stored writes nor requests for other units take a place of the security lane, and refusals take none of the ordinary one. A quarter of the ordinary queue is kept for `ServerWriteApplied`, which requests for other units cannot take. A flood of refusals, which any client can cause, can fill the security lane, and a flood of stored writes the ordinary one |
+| May it block | Yes. Requests are served and answered, `Serve` returns within its bound, and the events behind it on its lane are queued and then dropped; the other lane goes on. The blocked goroutine is not replaced; after `Serve` returns only such goroutines are left, at most one per lane, and `EventStats()` reports them (`Delivering`, `SecurityDelivering`) |
+| Which `Server` methods may it call | All of them, `HandleHoldingRegisters` included (the event of that request is queued, behind it when it is on the same lane); it may also end `Serve` |
 | A panic or `runtime.Goexit` | A panic is recovered and counted (`Failed`), and delivery goes on. A `runtime.Goexit` ends the delivery goroutine and is counted; a new goroutine, started by the last deferred call of the one that ended, delivers the rest. Neither changes an outcome or an answer |
 | What it gets | A `ServerEvent` of its own: the `Server` keeps no reference to it, and its `Models` and `Points` are built for it alone |
 | What it is for | Monitoring. The system of record of what is stored is the `Server` (`Model`) and `OnWrite`, which sees every write before it is stored |
@@ -696,7 +711,15 @@ behave the same; `SetRegisters` calls no function.
 
 The `Server` does not listen. Pass it to `modbus.NewServer`, which owns the
 listener, connections, idle timeout, client limit, TLS, logging and metrics.
-go-modbus serves `tcp://` and `tcp+tls://`. `Server.Serve(ctx, conf)` is a
+go-modbus serves `tcp://` and `tcp+tls://`; `rtu://` (one slave on a serial
+line) since go-modbus v1.34.0; and `ascii://` (serial), `udp://`,
+`rtuovertcp://`, `rtuoverudp://` and `asciiovertcp://` since go-modbus v1.35.0
+(go-modbus API.md, "Server transports"). On the serial framings set
+`ServerConfig.UnitIDs` to the device's unit ID, so that go-modbus drops the
+frames of other units unanswered; go-modbus requires it on `ascii://`, and
+`SilentToOtherUnits` has the same effect on the others. A `udp://` or
+`rtuoverudp://` server does not authenticate the source of a datagram: see
+go-modbus SECURITY.md before exposing one. `Server.Serve(ctx, conf)` is a
 convenience that starts such a server, waits for `ctx` and shuts it down
 (allowing connections five seconds to end). When a request is still being
 served after those five seconds (an `OnWrite` that does not return, say),
@@ -820,7 +843,7 @@ type ServerOptions struct {
     SilentToOtherUnits bool
     RegType            modbus.RegType
     OnWrite            func(ctx context.Context, w *sunspec.ServerWrite) error
-    MaxPendingDecisions int    // see sunspec.ServerOptions (since v0.15.0)
+    MaxPendingDecisions int    // see sunspec.ServerOptions; 0: 10 (since v0.15.0)
 }
 
 func Capture(ctx context.Context, device *sunspec.Device, raw bool) (*File, error)

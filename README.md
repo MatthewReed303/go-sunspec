@@ -9,6 +9,8 @@
 
 **go-sunspec is a Go library for reading, writing and serving SunSpec devices over Modbus.** It discovers the SunSpec models a solar inverter, energy meter, battery or other DER device exposes, reads them over Modbus TCP, RTU or ASCII, decodes every point into typed, scaled values with units, and writes control points by name — using the official [SunSpec Alliance](https://sunspec.org/) model definitions compiled into your program. The same definitions work the other way: build a device from models and point values and [serve it](#serving-a-device) over Modbus TCP or Modbus TCP with TLS, as a simulator or as the SunSpec interface of your own equipment.
 
+New to SunSpec? Start with [PROTOCOL.md](PROTOCOL.md).
+
 Use it to build solar monitoring, energy-management (EMS), data-logging, DER-integration and device-simulation software in Go, or use [`sunspecctl`](https://github.com/otfabric/sunspecctl), the command-line tool built on it, to inspect or simulate a device from the terminal. It is pure Go with no CGO, built on [otfabric/go-modbus](https://github.com/otfabric/go-modbus).
 
 **Quick links:** [Quick start](#quick-start) · [Install](#install) · [Supported models](#supported-sunspec-models) · [Library API](#api) · [Serving a device](#serving-a-device) · [`sunspecctl` CLI](#command-line-tool) · [FAQ](#faq) · [API reference](API.md)
@@ -416,12 +418,12 @@ defer ms.Stop()
 err = srv.SetPoint(1, "W", 4350) // model at index 1 of the chain
 ```
 
-`srv.Serve(ctx, &modbus.ServerConfig{...})` does the `NewServer` / `Start` / wait / `Shutdown` sequence in one call when you do not need the Modbus server yourself. The go-modbus server listens on `tcp://` or, with a server certificate and client CAs in the `ServerConfig`, `tcp+tls://` (Modbus/TCP Security).
+`srv.Serve(ctx, &modbus.ServerConfig{...})` does the `NewServer` / `Start` / wait / `Shutdown` sequence in one call when you do not need the Modbus server yourself. The go-modbus server listens on `tcp://` or, with a server certificate and client CAs in the `ServerConfig`, `tcp+tls://` (Modbus/TCP Security). It also serves one slave on a serial line, `rtu:///dev/ttyUSB0` (since go-modbus v1.34.0) or `ascii://` (since v1.35.0), with the line settings of the `ServerConfig`, and `udp://`, `rtuovertcp://`, `rtuoverudp://` and `asciiovertcp://` (since v1.35.0). On the serial framings set `ServerConfig.UnitIDs` to the device's unit ID (required on `ascii://`), or `ServerOptions.SilentToOtherUnits`, so that requests for other units are not answered.
 
 - **Values** — A point takes its engineering value; the encoder divides by 10^scale factor and rounds to the nearest integer, halves away from zero. The scale factor is the value you give for the `sunssf` point. A point you do not set is served as "not implemented". A value that does not fit its type after scaling is an error (`ErrValueOutOfRange`), never wrapped or clamped.
 - **Groups** — `Values.Add("module", ...)` adds an instance of a repeating group; count points such as `NPt` are filled in from the number of instances. Nested groups nest.
 - **Updates** — `SetPoint`, `SetValues`, `Update` (several points, nested ones, in one atomic step) and `SetRegisters` are safe while the device is served. A read of a model in a single Modbus request never sees half an update. The layout is fixed: an update cannot change a model's length. The function given to `Update` runs without the `Server`'s lock held and is called again when the model changed while it ran (since v0.11.0), so it must do nothing but change the values it is given ([API.md](API.md#updates)).
-- **Client writes** — Clients can write (FC 6 and 16) points whose SunSpec access is `RW`. Read-only points, headers, the marker, count points, parts of a point and unmapped addresses are refused with exception 2. `ServerOptions.OnWrite` sees every write, decoded, before it takes effect and can refuse it. It runs without the `Server`'s lock held (since v0.11.0), so it may block and call the `Server`'s methods; a write whose model changed meanwhile is refused with exception 4 ([API.md](API.md#the-onwrite-contract)). `ServerOptions.OnRead` decides reads the same way, by model, and `ServerOptions.OnEvent` reports every write stored and every request refused, with the reason (since v0.13.0; [API.md](API.md#reads-and-the-two-layers-that-decide)), asynchronously and best-effort from a bounded queue that drops and counts (since v0.16.0; [API.md](API.md#events)).
+- **Client writes** — Clients can write (FC 6 and 16) points whose SunSpec access is `RW`. Read-only points, headers, the marker, count points, parts of a point and unmapped addresses are refused with exception 2. `ServerOptions.OnWrite` sees every write, decoded, before it takes effect and can refuse it. It runs without the `Server`'s lock held (since v0.11.0), so it may call the `Server`'s methods; one that blocks holds its connection, or, on `udp://` and serial servers, a goroutine all clients share, and at most `MaxPendingDecisions` (10 by default) run at once; a write whose model changed meanwhile is refused with exception 4 ([API.md](API.md#the-onwrite-contract)). `ServerOptions.OnRead` decides reads the same way, by model, and `ServerOptions.OnEvent` reports every write stored and every request refused, with the reason (since v0.13.0; [API.md](API.md#reads-and-the-two-layers-that-decide)), asynchronously and best-effort from two bounded queues, one for refusals and one for the rest, that drop and count (since v0.16.0, two since v0.21.0; [API.md](API.md#events)).
 - **Without I/O** — `EncodeModel(schema, values)` returns the registers of one model, and `DecodedModel.Values()` turns a decoded model back into values: `EncodeModel` and `DecodeModel` are each other's inverse.
 
 Full contract: [API.md](API.md#serving). There is no authentication in Modbus: see [SECURITY.md](SECURITY.md) before you listen on a network.
@@ -606,7 +608,7 @@ not been verified, is in [LIMITATIONS.md](LIMITATIONS.md).
 ## Requirements
 
 - Go 1.26+
-- [otfabric/go-modbus](https://github.com/otfabric/go-modbus) v1.33.0+
+- [otfabric/go-modbus](https://github.com/otfabric/go-modbus) v1.35.0+
 
 The tests of package `devicefile` validate files against its JSON Schema with [santhosh-tekuri/jsonschema](https://github.com/santhosh-tekuri/jsonschema) v6. It is a test dependency only: programs that import go-sunspec do not build it.
 

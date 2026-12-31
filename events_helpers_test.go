@@ -35,11 +35,17 @@ func (l *eventLane[E]) idle() bool {
 	return !l.running
 }
 
+// idle reports whether both lanes are. The security lane is looked at
+// again last: an observer on the ordinary lane may have queued to it.
+func (l *eventLanes[E]) idle() bool {
+	return l.security.idle() && l.ordinary.idle() && l.security.idle()
+}
+
 // settle waits until l has delivered every event queued so far: events are
 // queued before the request they report is answered or WritePoint returns,
-// so after that the observer has seen them all. A nil lane has nothing to
+// so after that the observer has seen them all. A nil l has nothing to
 // deliver.
-func settle[E any](t testing.TB, l *eventLane[E]) {
+func settle[E any](t testing.TB, l *eventLanes[E]) {
 	t.Helper()
 	if l == nil {
 		return
@@ -65,6 +71,6 @@ func (e *events) settled(t testing.TB, srv *Server) []ServerEvent {
 // far and returns what s collected.
 func settledWrites(t testing.TB, o *WriteOptions, s *sink[WriteEvent]) []WriteEvent {
 	t.Helper()
-	settle(t, o.lane())
+	settle(t, o.lanes())
 	return s.all()
 }

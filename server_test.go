@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -662,6 +663,118 @@ func TestServerServeRefusesTLSHandshakeTimeoutAboveTheCap(t *testing.T) {
 	if !errors.As(err, &ce) || ce.Field != "TLSHandshakeTimeout" {
 		t.Errorf("Serve with TLSHandshakeTimeout above MaxTimeout: %v, want a ConfigurationError for TLSHandshakeTimeout", err)
 	}
+}
+
+// Serve passes an rtu:// URL to go-modbus, which serves one slave on a
+// serial line since v1.34.0: the URL is accepted and Serve fails only
+// opening the port, which does not exist. Up to go-modbus v1.33.x it was a
+// ConfigurationError for URL (unsupported scheme).
+func TestServerServeRTUURLOpensTheSerialPort(t *testing.T) {
+	t.Cleanup(leakCheck(t))
+	srv := ctlServer(t, nil)
+	port := filepath.Join(t.TempDir(), "no-such-tty")
+	err := srv.Serve(context.Background(), &modbus.ServerConfig{URL: "rtu://" + filepath.ToSlash(port), Logger: modbus.NopLogger()})
+	if err == nil {
+		t.Fatal("Serve on a serial port that does not exist must fail")
+	}
+	var ce *modbus.ConfigurationError
+	if errors.As(err, &ce) {
+		t.Errorf("Serve with an rtu:// URL: %v, want the error of opening the port, not a ConfigurationError", err)
+	}
+}
+
+// Serve passes the framings go-modbus serves since v1.35.0 through: a
+// go-modbus client of the same scheme discovers the device over each, on
+// loopback. Up to go-modbus v1.34.x each was a ConfigurationError for URL.
+func TestServerServeNetworkFramings(t *testing.T) {
+	t.Cleanup(leakCheck(t))
+	for _, tc := range []struct {
+		scheme string
+		udp    bool
+		units  modbus.UnitIDSet
+	}{
+		{scheme: "udp", udp: true},
+		{scheme: "rtuoverudp", udp: true, units: modbus.MustUnitIDSet(1)},
+		{scheme: "rtuovertcp", units: modbus.MustUnitIDSet(1)},
+		{scheme: "asciiovertcp", units: modbus.MustUnitIDSet(1)},
+	} {
+		t.Run(tc.scheme, func(t *testing.T) {
+			srv := ctlServer(t, nil)
+			addr := listenAddr(t)
+			if tc.udp {
+				addr = udpAddr(t)
+			}
+			url := tc.scheme + "://" + addr
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- srv.Serve(ctx, &modbus.ServerConfig{URL: url, UnitIDs: tc.units, Logger: modbus.NopLogger()})
+			}()
+			client, err := modbus.New(modbus.Config{URL: url, Timeout: 500 * time.Millisecond, DialTimeout: 2 * time.Second, Logger: modbus.NopLogger()})
+			if err != nil {
+				t.Fatalf("modbus.New: %v", err)
+			}
+			// Until the server is up, a TCP dial is refused and a datagram
+			// is lost.
+			var readErr error
+			for range 50 {
+				if readErr = client.Open(); readErr == nil {
+					if _, readErr = client.ReadRegisters(testCtx(t), 1, 40000, 2, modbus.HoldingRegister); readErr == nil {
+						break
+					}
+					_ = client.Close()
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if readErr != nil {
+				t.Fatalf("no answer over %s: %v", tc.scheme, readErr)
+			}
+			dev, err := Discover(testCtx(t), client, at(40000))
+			if err != nil {
+				t.Fatalf("Discover over %s: %v", tc.scheme, err)
+			}
+			if len(dev.Discovery.Models) != 3 {
+				t.Errorf("%d models discovered over %s", len(dev.Discovery.Models), tc.scheme)
+			}
+			_ = client.Close()
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("Serve over %s returned %v", tc.scheme, err)
+			}
+		})
+	}
+}
+
+// go-modbus checks the units of the new framings: ascii:// requires
+// UnitIDs, udp:// refuses them. Serve returns its ConfigurationError.
+func TestServerServeUnitIDsChecked(t *testing.T) {
+	t.Cleanup(leakCheck(t))
+	srv := ctlServer(t, nil)
+	port := filepath.ToSlash(filepath.Join(t.TempDir(), "no-such-tty"))
+	for _, conf := range []*modbus.ServerConfig{
+		{URL: "ascii://" + port, Logger: modbus.NopLogger()},
+		{URL: "udp://" + udpAddr(t), UnitIDs: modbus.MustUnitIDSet(1), Logger: modbus.NopLogger()},
+	} {
+		err := srv.Serve(context.Background(), conf)
+		var ce *modbus.ConfigurationError
+		if !errors.As(err, &ce) || ce.Field != "UnitIDs" {
+			t.Errorf("Serve %s: %v, want a ConfigurationError for UnitIDs", conf.URL, err)
+		}
+	}
+}
+
+// udpAddr returns a free UDP address on loopback.
+func udpAddr(t testing.TB) string {
+	t.Helper()
+	c, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("find free UDP port: %v", err)
+	}
+	addr := c.LocalAddr().String()
+	if err := c.Close(); err != nil {
+		t.Fatalf("release UDP port: %v", err)
+	}
+	return addr
 }
 
 func TestServerServe(t *testing.T) {

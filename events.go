@@ -4,14 +4,16 @@ package sunspec
 
 import "sync"
 
-// DefaultEventQueueLength is the number of events ServerOptions.OnEvent and
-// WriteOptions.OnEvent queue when their EventQueueLength is zero or
-// negative. Since v0.16.0.
+// DefaultEventQueueLength is the number of events each of the two queues of
+// ServerOptions.OnEvent and WriteOptions.OnEvent holds when their
+// EventQueueLength is zero or negative. Since v0.16.0.
 const DefaultEventQueueLength = 256
 
-// EventStats counts what the delivery lane of an OnEvent did: the lane of
-// a Server (Server.EventStats) or of a WriteOptions
-// (WriteOptions.EventStats). The counts start at zero and only grow;
+// EventStats counts what the two delivery lanes of an OnEvent did, the
+// security lane and the ordinary one: those of a Server
+// (Server.EventStats) or of a WriteOptions (WriteOptions.EventStats). Every
+// field is for both lanes together, but SecurityDropped and
+// SecurityDelivering. The counts start at zero and only grow;
 // Queued and Delivering are the state when the stats were taken. They are
 // read without calling OnEvent, and go on when OnEvent blocks. Since
 // v0.16.0.
@@ -19,21 +21,30 @@ type EventStats struct {
 	// Delivered counts the OnEvent calls that returned, those with a gap
 	// event (ServerEventsDropped, WriteEventsDropped) included.
 	Delivered uint64
-	// Dropped counts the events that were not queued because the queue
+	// Dropped counts the events that were not queued because their queue
 	// was full. DroppedWrites counts those of them that report a write:
 	// ServerWriteApplied on a Server; WriteAcknowledged and WriteFailed on
 	// a client. They are in Dropped too.
 	Dropped       uint64
 	DroppedWrites uint64
+	// SecurityDropped counts those of Dropped that the security lane lost:
+	// refusals (see ServerOptions.OnEvent) and, on a client, writes refused
+	// or failed (see WriteOptions.OnEvent). Dropped minus SecurityDropped is
+	// what the ordinary lane lost. Since v0.21.0.
+	SecurityDropped uint64
 	// Failed counts the OnEvent calls that panicked or called
 	// runtime.Goexit.
 	Failed uint64
 	// Queued is the number of events waiting to be delivered.
 	Queued int
-	// Delivering reports whether an OnEvent call is running. An OnEvent
-	// that blocks keeps it true: the events behind it wait in the queue
-	// until it returns, or are dropped once the queue is full.
+	// Delivering reports whether an OnEvent call is running, on either
+	// lane. An OnEvent that blocks keeps it true: the events behind it on
+	// its lane wait in the queue until it returns, or are dropped once that
+	// queue is full.
 	Delivering bool
+	// SecurityDelivering reports whether an OnEvent call of the security
+	// lane is running. Since v0.21.0.
+	SecurityDelivering bool
 }
 
 // eventKinds is the number of event kinds a lane counts drops of.
@@ -220,4 +231,50 @@ func (l *eventLane[E]) snapshot() EventStats {
 	st.Queued = l.n
 	st.Delivering = l.delivering
 	return st
+}
+
+// eventLanes is the delivery of one OnEvent: security-relevant events and
+// ordinary ones each have a lane, with a queue and a goroutine of its own,
+// so that ordinary events can neither take the places of security-relevant
+// ones nor, when the function blocks on one, hold them up. The two
+// goroutines may call the function at the same time, and there is no order
+// between the lanes.
+type eventLanes[E any] struct {
+	security, ordinary *eventLane[E]
+}
+
+// newEventLanes returns two lanes of length events each (zero or negative:
+// DefaultEventQueueLength). A fraction of the ordinary one, a quarter when
+// reserve is set, is kept for reserved events.
+func newEventLanes[E any](length int, reserve bool, mark func(gapCounts) E) *eventLanes[E] {
+	if length <= 0 {
+		length = DefaultEventQueueLength
+	}
+	kept := 0
+	if reserve {
+		kept = length / 4
+	}
+	return &eventLanes[E]{
+		security: newEventLane(length, 0, mark),
+		ordinary: newEventLane(length, kept, mark),
+	}
+}
+
+// snapshot returns the counts and state of both lanes together. A nil
+// eventLanes has none.
+func (l *eventLanes[E]) snapshot() EventStats {
+	if l == nil {
+		return EventStats{}
+	}
+	sec, ord := l.security.snapshot(), l.ordinary.snapshot()
+	return EventStats{
+		Delivered:          sec.Delivered + ord.Delivered,
+		Dropped:            sec.Dropped + ord.Dropped,
+		DroppedWrites:      sec.DroppedWrites + ord.DroppedWrites,
+		SecurityDropped:    sec.Dropped,
+		Failed:             sec.Failed + ord.Failed,
+		Queued:             sec.Queued + ord.Queued,
+		Delivering:         sec.Delivering || ord.Delivering,
+		SecurityDelivering: sec.Delivering,
+	}
 }

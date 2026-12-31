@@ -4,8 +4,10 @@ package sunspec
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -293,82 +295,164 @@ func TestEventLaneBlockedObserverIsNotReplaced(t *testing.T) {
 	})
 }
 
+// floodServer returns a Server with queues of 8 whose observer blocks on
+// the request with RequestSeq 1 until letGo, and functions that send it
+// requests with increasing RequestSeq: a refused read, a stored write and a
+// read for another unit ID. The Server is called directly, as go-modbus
+// calls it.
+func floodServer(t *testing.T) (srv *Server, got *sink[ServerEvent], refused, foreign func(), write func(v uint16), letGo func()) {
+	release := make(chan struct{})
+	got = &sink[ServerEvent]{}
+	srv, rw := twoCtlServer(t, &ServerOptions{
+		EventQueueLength: 8, // 2 of the ordinary lane reserved for stored writes
+		OnEvent: func(e ServerEvent) {
+			if e.RequestSeq == 1 {
+				<-release
+			}
+			got.add(e)
+		},
+	})
+	ctx := context.Background()
+	seq := uint64(0)
+	read := func(unit uint8) {
+		seq++
+		if _, err := srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: unit, Addr: 1, Quantity: 1, RequestSeq: seq}); err == nil {
+			t.Fatal("a read outside the map or for another unit was served")
+		}
+	}
+	write = func(v uint16) {
+		seq++
+		if _, err := srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 1, Addr: rw[0], Quantity: 1, IsWrite: true, Args: []uint16{v}, RequestSeq: seq}); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+	letGo = sync.OnceFunc(func() { close(release) })
+	t.Cleanup(letGo) // so that a failed test does not leave the observer blocked
+	return srv, got, func() { read(1) }, func() { read(2) }, write, letGo
+}
+
 // TestServerEventFlood: on a Server, a flood of refused requests against a
-// blocked observer never drops the report of a stored write while the
-// reserved quarter of the queue is free; stored writes beyond it are
-// dropped and counted in DroppedWrites; the observer gets the gap before
-// the next event, with the exact counts, and everything in order. The
-// Server is called directly, as go-modbus calls it.
+// blocked observer is bounded and counted as security losses, and neither
+// drops nor delays the report of a stored write; released, the observer
+// gets the refusals queued, in order, then the gap with the exact counts.
 func TestServerEventFlood(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		release := make(chan struct{})
-		entered := make(chan struct{}, 1)
-		got := &sink[ServerEvent]{}
-		srv, rw := twoCtlServer(t, &ServerOptions{
-			EventQueueLength: 8, // 2 reserved
-			OnEvent: func(e ServerEvent) {
-				if e.RequestSeq == 1 {
-					entered <- struct{}{}
-					<-release
-				}
-				got.add(e)
-			},
-		})
-		ctx := context.Background()
-		seq := uint64(0)
-		refusedRead := func() {
-			seq++
-			_, err := srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 1, Addr: 1, Quantity: 1, RequestSeq: seq})
-			if err == nil {
-				t.Fatal("a read outside the map was served")
-			}
-		}
-		write := func(v uint16) {
-			seq++
-			if _, err := srv.HandleHoldingRegisters(ctx, &modbus.HoldingRegistersRequest{UnitID: 1, Addr: rw[0], Quantity: 1, IsWrite: true, Args: []uint16{v}, RequestSeq: seq}); err != nil {
-				t.Fatalf("write: %v", err)
-			}
-		}
-		refusedRead() // seq 1: in the call
-		<-entered
-		for range 50 { // seq 2..51: 6 queued, 44 dropped
-			refusedRead()
-		}
-		write(1) // seq 52: queued in the reserve
-		write(2) // seq 53: queued in the reserve
-		write(3) // seq 54: dropped, counted as a write
-		write(4) // seq 55: dropped, counted as a write
-		st := srv.EventStats()
-		if st.Dropped != 46 || st.DroppedWrites != 2 || st.Queued != 8 || !st.Delivering {
-			t.Fatalf("stats %+v, want 46 dropped, 2 of them writes, 8 queued", st)
-		}
-		if dm, _ := srv.Model(0); dm.Point("Rw").RawValue != uint16(4) {
-			t.Errorf("Rw is %v, want 4: a dropped event drops nothing stored", dm.Point("Rw").RawValue)
-		}
-		close(release)
+		srv, got, refused, _, write, letGo := floodServer(t)
+		refused() // seq 1: in the call
 		synctest.Wait()
-		write(5) // seq 56: after the drops of seq 54 and 55
+		for range 50 { // seq 2..51: 8 queued, 42 dropped
+			refused()
+		}
+		write(1) // seq 52, on the ordinary lane
+		write(2) // seq 53
+		synctest.Wait()
+		if g := seqs(got.all()); !slices.Equal(g, []uint64{52, 53}) {
+			t.Fatalf("delivered %v while the observer blocks on a refusal, want the stored writes 52 and 53", g)
+		}
+		if n := srv.events.security.started; n != 1 {
+			t.Errorf("%d goroutines started for a flood of refusals, want 1", n)
+		}
+		want := EventStats{Delivered: 2, Dropped: 42, SecurityDropped: 42, Queued: 8, Delivering: true, SecurityDelivering: true}
+		if st := srv.EventStats(); st != want {
+			t.Fatalf("stats %+v, want %+v", st, want)
+		}
+		letGo()
 		synctest.Wait()
 		evs := got.all()
-		want := []uint64{1, 2, 3, 4, 5, 6, 7, 0, 52, 53, 0, 56}
-		if g := seqs(evs); !slices.Equal(g, want) {
-			t.Fatalf("delivered %v, want %v", g, want)
+		if g := seqs(evs); !slices.Equal(g, []uint64{52, 53, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0}) {
+			t.Fatalf("delivered %v, want 52 53, then 1 to 9 and the gap", g)
 		}
-		if evs[7].Dropped != (ServerDrops{ReadRefused: 44}) {
-			t.Errorf("first gap %+v, want 44 reads refused", evs[7].Dropped)
-		}
-		if evs[10].Dropped != (ServerDrops{WriteApplied: 2}) {
-			t.Errorf("second gap %+v, want 2 writes applied", evs[10].Dropped)
-		}
-		for _, i := range []int{8, 9, 11} {
-			if evs[i].Kind != ServerWriteApplied || len(evs[i].Points) != 1 {
-				t.Errorf("event %d = %+v, want a stored write with its point", i, evs[i])
-			}
-		}
-		if evs[7].ClientAddr != "" || evs[7].Models != nil || evs[7].Points != nil {
-			t.Errorf("gap event %+v carries request fields", evs[7])
+		gap := evs[len(evs)-1]
+		if gap.Dropped != (ServerDrops{ReadRefused: 42}) || gap.ClientAddr != "" || gap.Models != nil || gap.Points != nil {
+			t.Errorf("gap event %+v, want 42 reads refused and no request fields", gap)
 		}
 	})
+}
+
+// OBS-R03, admission, saturation, delivery and separate counts: with the
+// observer blocked on an ordinary event and the ordinary queue overflowing,
+// with stored writes or with requests for another unit ID, a refusal is
+// admitted and delivered at once, and the losses are counted as ordinary
+// ones only. Up to v0.20.0 both kinds shared one queue: the refusal was
+// dropped.
+func TestServerRefusalPastOrdinaryFlood(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want EventStats // while the observer blocks
+	}{
+		// 49 behind the blocked one: 8 queued, or 6 with 2 places reserved.
+		{"stored writes", EventStats{Delivered: 1, Dropped: 41, DroppedWrites: 41, Queued: 8, Delivering: true}},
+		{"other units", EventStats{Delivered: 1, Dropped: 43, Queued: 6, Delivering: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv, got, refused, foreign, write, letGo := floodServer(t)
+				for i := range uint16(50) {
+					if tc.want.DroppedWrites > 0 {
+						write(i)
+					} else {
+						foreign()
+					}
+					if i == 0 {
+						synctest.Wait() // seq 1: in the call
+					}
+				}
+				refused() // seq 51
+				synctest.Wait()
+				if evs := got.all(); len(evs) != 1 || evs[0].RequestSeq != 51 || evs[0].Refusal != RefusedAddress {
+					t.Errorf("delivered %+v while the observer blocks on an ordinary event, want the refusal", evs)
+				}
+				if st := srv.EventStats(); st != tc.want {
+					t.Errorf("stats %+v, want %+v", st, tc.want)
+				}
+				letGo()
+				synctest.Wait()
+			})
+		})
+	}
+}
+
+// Requests for another unit ID cannot take the quarter of the ordinary
+// queue kept for stored writes.
+func TestServerOtherUnitsLeaveTheReserve(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv, _, _, foreign, write, letGo := floodServer(t)
+		foreign()
+		synctest.Wait()
+		for range 50 {
+			foreign()
+		}
+		write(1)
+		write(2)
+		write(3) // dropped
+		if st := srv.EventStats(); st.DroppedWrites != 1 || st.Dropped != 45 || st.SecurityDropped != 0 || st.Queued != 8 {
+			t.Errorf("stats %+v, want 45 dropped, 1 of them a write, none of the security lane, 8 queued", st)
+		}
+		letGo()
+		synctest.Wait()
+	})
+}
+
+// Which lane a WriteEvent takes.
+func TestWriteEventSecurityRelevant(t *testing.T) {
+	for _, tc := range []struct {
+		ev   WriteEvent
+		want bool
+	}{
+		{WriteEvent{Kind: WriteAcknowledged}, false},
+		{WriteEvent{Kind: WriteFailed, Err: modbus.ErrRequestTimedOut}, true},
+		{WriteEvent{Kind: WriteNotSent, Err: errAuthorizeDidNotReturn}, true},
+		{WriteEvent{Kind: WriteNotSent, Err: fmt.Errorf("write: %w", ErrPointNotWritable)}, true},
+		{WriteEvent{Kind: WriteNotSent, Err: ErrModelChanged}, true},
+		{WriteEvent{Kind: WriteNotSent, Err: modbus.ErrFunctionCodeNotAllowed}, true},
+		{WriteEvent{Kind: WriteNotSent, Err: ErrPointNotFound}, false},
+		{WriteEvent{Kind: WriteNotSent, Err: &EncodeError{Message: "x"}}, false},
+		{WriteEvent{Kind: WriteNotSent, Err: modbus.ErrRequestTimedOut}, false},
+	} {
+		if got := tc.ev.securityRelevant(); got != tc.want {
+			t.Errorf("%v with %v: security-relevant %v, want %v", tc.ev.Kind, tc.ev.Err, got, tc.want)
+		}
+	}
 }
 
 // TestServerEventStatsWithoutOnEvent: a Server without OnEvent has no

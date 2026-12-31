@@ -5,6 +5,7 @@ package sunspec
 import (
 	"context"
 	"errors"
+	"net"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -303,4 +304,162 @@ func TestC01SlowOnRead(t *testing.T) {
 	if r := recv(t, slow, "the slow read"); r.err != nil || r.regs[0] != 22 {
 		t.Fatalf("slow read: %v, %v", r.regs, r.err)
 	}
+}
+
+// F2 of the policy 1.11 review (C6, C11): without MaxPendingDecisions, and
+// with a negative one, OnWrite calls abandoned by several Serve calls add up
+// to DefaultMaxPendingDecisions and no further: the next write is refused
+// at once with exception 6. Up to v0.20.0 each Serve started with a fresh
+// budget and the calls grew without bound.
+func TestC11DefaultBoundAcrossServes(t *testing.T) {
+	saved := serveShutdownTimeout
+	serveShutdownTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { serveShutdownTimeout = saved })
+	for name, limit := range map[string]int{"zero": 0, "negative": -1} {
+		t.Run(name, func(t *testing.T) {
+			leaks := leakCheck(t)
+			entered := make(chan struct{}, 2*DefaultMaxPendingDecisions)
+			release, letGo := gate(t)
+			srv, rw := twoCtlServer(t, &ServerOptions{
+				MaxPendingDecisions: limit,
+				OnWrite: func(context.Context, *ServerWrite) error {
+					entered <- struct{}{}
+					<-release // ignores ctx
+					return nil
+				},
+			})
+			const perServe = DefaultMaxPendingDecisions / 2
+			var ended []<-chan error
+			for range 2 {
+				addr, stop, served := serveOnce(t, srv)
+				for range perServe {
+					client := dial(t, addr, callbackTimeout)
+					ended = append(ended, goErr(func() error {
+						return client.WriteRegisters(context.Background(), 1, rw[0], []uint16{33})
+					}))
+					recv(t, entered, "OnWrite")
+				}
+				stop()
+				if err := recv(t, served, "Serve to return"); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("Serve: %v, want context.DeadlineExceeded", err)
+				}
+			}
+			addr, stop, served := serveOnce(t, srv)
+			client := dial(t, addr, time.Second)
+			if err := client.WriteRegisters(context.Background(), 1, rw[0], []uint16{44}); !errors.Is(err, modbus.ErrServerDeviceBusy) {
+				t.Errorf("write with %d abandoned decisions: %v, want modbus.ErrServerDeviceBusy", srv.PendingDecisions(), err)
+			}
+			if n := srv.PendingDecisions(); n != DefaultMaxPendingDecisions {
+				t.Errorf("PendingDecisions = %d, want %d", n, DefaultMaxPendingDecisions)
+			}
+			letGo()
+			for _, e := range ended {
+				if err := recv(t, e, "an abandoned write to end"); err == nil {
+					t.Error("a write succeeded on a connection that was shut down")
+				}
+			}
+			stop()
+			if err := recv(t, served, "the last Serve to return"); err != nil {
+				t.Errorf("last Serve: %v", err)
+			}
+			leaks()
+		})
+	}
+}
+
+// C11: after a Serve that gave up waiting for an OnWrite, the goroutine of
+// that call is the only one left. Up to go-modbus v1.28.0 one of go-modbus's
+// own waited beside it.
+func TestC11AbandonedDecisionLeavesOnlyItsGoroutine(t *testing.T) {
+	saved := serveShutdownTimeout
+	serveShutdownTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { serveShutdownTimeout = saved })
+	leaks := leakCheck(t)
+	entered := make(chan struct{}, 1)
+	release, letGo := gate(t)
+	srv, rw := twoCtlServer(t, &ServerOptions{OnWrite: func(context.Context, *ServerWrite) error {
+		entered <- struct{}{}
+		<-release
+		return nil
+	}})
+	before := goroutineStacks()
+	addr, stop, served := serveOnce(t, srv)
+	client := dial(t, addr, callbackTimeout)
+	write := goErr(func() error { return client.WriteRegisters(context.Background(), 1, rw[0], []uint16{33}) })
+	recv(t, entered, "OnWrite")
+	stop()
+	if err := recv(t, served, "Serve to return"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Serve: %v, want context.DeadlineExceeded", err)
+	}
+	if err := recv(t, write, "the write to end"); err == nil {
+		t.Error("the write succeeded on a connection that was shut down")
+	}
+	_ = client.Close()
+	onlyObserverLeft(t, before, "TestC11AbandonedDecisionLeavesOnlyItsGoroutine.func")
+	letGo()
+	leaks()
+}
+
+// C1 and C5 on a transport without connections: a datagram server serves
+// every client on 16 goroutines. With OnWrite blocking for as many writes
+// as DefaultMaxPendingDecisions lets through, the writes beyond are refused
+// and another client's read is still served. Up to v0.20.0 16 such writes
+// held every goroutine, and the read timed out.
+func TestC01DatagramDecisionsLeaveRoom(t *testing.T) {
+	leaks := leakCheck(t)
+	entered := make(chan struct{}, 16)
+	release, letGo := gate(t)
+	srv, rw := twoCtlServer(t, &ServerOptions{OnWrite: func(context.Context, *ServerWrite) error {
+		entered <- struct{}{}
+		<-release
+		return nil
+	}})
+	addr := udpAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := goErr(func() error {
+		return srv.Serve(ctx, &modbus.ServerConfig{URL: "udp://" + addr, Logger: modbus.NopLogger()})
+	})
+	reader, err := modbus.New(modbus.Config{URL: "udp://" + addr, Timeout: time.Second, Logger: modbus.NopLogger()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Open(); err != nil {
+		t.Fatal(err)
+	}
+	read := func() error {
+		_, err := reader.ReadHoldingRegisters(context.Background(), 1, rw[1], 1)
+		return err
+	}
+	for range 10 { // a datagram sent before the server listens is lost
+		if err = read(); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatalf("read before the writes: %v", err)
+	}
+	conn, err := net.Dial("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 16 {
+		if _, err := conn.Write(mbap(uint16(i+1), 6, byte(rw[0]>>8), byte(rw[0]), 0, 33)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range DefaultMaxPendingDecisions {
+		recv(t, entered, "OnWrite")
+	}
+	if err := read(); err != nil {
+		t.Errorf("another client's read while %d OnWrite calls block: %v", srv.PendingDecisions(), err)
+	}
+	letGo()
+	_ = conn.Close()
+	_ = reader.Close()
+	cancel()
+	if err := recv(t, served, "Serve to return"); err != nil {
+		t.Errorf("Serve: %v", err)
+	}
+	leaks()
 }
